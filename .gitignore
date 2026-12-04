@@ -9,5 +9,5 @@ __pycache__/
 results/
 *.log
 
-# Sample audio (keep the small text fixtures under tests/fixtures/)
-tests/fixtures/*.wav
+# Local-only sample fixtures (audio and transcripts)
+tests/fixtures/

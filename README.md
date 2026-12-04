@@ -66,7 +66,7 @@ bash scripts/start_nemotron_server.sh
 
 - `pipeline/` — pipeline code
 - `scripts/` — environment setup and model server
-- `tests/fixtures/` — sample transcript and alignment data (sample audio is gitignored)
+- `tests/fixtures/` — local-only sample audio and transcript data (gitignored)
 
 ## Not implemented
 
