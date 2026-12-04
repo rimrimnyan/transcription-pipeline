@@ -1,7 +1,7 @@
 # Transcription pipeline
 
 Three-stage speech transcription with speaker labels, using Whisper, Nemotron and
-Qwen. Each model is loaded **once per stage per batch** and results are cached
+Qwen. Each model is loaded **once per stage** (one subprocess per stage) and results are cached
 in **one Parquet file** so reruns skip work whose inputs have not changed.
 
 ## Pipeline
@@ -22,24 +22,32 @@ here). Validation failures become `success=false` rows and are excluded from
 processing. Then it processes the collected items in **stage-major order across
 the whole collected set**:
 
-- load the step1 model once per chunk, run step1 over **all** items (chunked by
-  `--batch-size`), exit/unload;
-- only after every step1 chunk is finished, load the step2 model once per
-  chunk and run step2 over all eligible items (chunked), exit/unload;
-- only after every step2 chunk is finished, load the step3 model once per
-  chunk and run step3 over all eligible items (chunked), exit/unload.
+- load the step1 model **once**, run step1 over **all** items, exit/unload;
+- only after step1 is finished, load the step2 model **once** and run step2
+  over all eligible items, exit/unload;
+- only after step2 is finished, load the step3 model **once** and run step3
+  over all eligible items, exit/unload.
 
-So for 33 items with the default `--batch-size 32`, step1 runs chunks
-`[32, 1]`, then step2 runs chunks `[32, 1]`, then step3 runs chunks `[32, 1]` —
-step2 never starts until all step1 chunks are done. Only one GPU model is resident at a time and
-each stage subprocess exits before the next starts (`transcript serve` is not
-used here). A per-item failure records `success=false` with a message and skips
-that item's downstream stages while the rest of the batch continues. Only dirty
-stages run per item (cached step JSON is restored for clean stages); the parquet
-file is rewritten atomically after collection and after every stage/batch so
-progress survives a crash. Internal stage files live in a temporary directory
-and are removed on exit; the only default output is the parquet file. Pass
-`--force` to rerun all stages.
+Each stage runs **one subprocess** with **one model load** regardless of
+`--batch-size`. `--batch-size` (default 32; 0 means all items) controls
+internal chunking **inside** `batch_worker` only: after every N items the
+worker atomically flushes the results file and per-item outputs so partial
+progress survives a crash, with a final flush at the end. For 33 items with
+the default `--batch-size 32`, each stage still runs one subprocess (one model
+load) over 33 items; the worker flushes after 32 items and again at 33. Step2
+never starts until the step1 subprocess exits, and step3 never starts until
+step2 exits. Only one GPU model is resident at a time and each stage
+subprocess exits before the next starts (`transcript serve` is not used here).
+If a stage subprocess dies, the orchestrator reads the partial results file
+flushed at the last chunk boundary, keeps successful items, and marks only the
+remaining/unprocessed items failed with the batch error before persisting. A
+per-item failure records `success=false` with a message and skips that item's
+downstream stages while the rest of the batch continues. Only dirty stages run
+per item (cached step JSON is restored for clean stages); the parquet file is
+rewritten atomically after collection and after every stage so progress
+survives a crash. Internal stage files live in **one temporary directory per
+stage** and are removed on exit; the only default output is the parquet file.
+Pass `--force` to rerun all stages.
 
 ## Output: `./transcripts.parquet`
 
@@ -123,15 +131,18 @@ or force regeneration with `--force`:
 uv run transcript run recordings/ --min-duration 1.0 --force
 ```
 
-Items are processed in stage-major order with chunks of 32 by default.
-`--batch-size 0` puts all eligible items for each stage in one chunk, so each
-model loads exactly once per `run`. Use a positive value to cap the chunk size
-(e.g. `--batch-size 8`); chunking is real and configurable, and the stage-major
-ordering (`all step1 chunks -> all step2 chunks -> all step3 chunks`) plus the
-one-model-at-a-time guarantee hold across the whole collected set:
+Items are processed in stage-major order with **one model load per stage**.
+`--batch-size` defaults to 32 but now controls only internal flushing/progress
+inside `batch_worker` (every N items), not subprocess boundaries: `32` and `0`
+both run one subprocess per stage with one model load; `32` flushes results to
+disk after every 32 items (and at the end) so a crash preserves completed
+chunks, while `0` means one internal chunk (flush only at the end). Stage-major
+ordering (`all of step1 -> all of step2 -> all of step3`) plus the
+one-model-at-a-time guarantee still hold across the whole collected set:
 
 ```bash
-uv run transcript run recordings/ --batch-size 8
+uv run transcript run recordings/ --batch-size 8   # flush/progress every 8 items
+uv run transcript run recordings/ --batch-size 0   # flush only at stage end
 ```
 
 ### Remote / YouTube inputs

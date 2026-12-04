@@ -1,14 +1,19 @@
 """Typer CLI and orchestration for the Whisper + Nemotron + Qwen pipeline.
 
 Execution model: collect all inputs first (expand, download, hash, validate;
-no model is loaded), then process the collected items stage by stage in
-batches. Each stage chunk runs as one subprocess -- the model is loaded
-once, every item in that chunk needing the stage is processed, then the
-subprocess exits and unloads before the next chunk/stage starts.
+no model is loaded), then process the collected items stage by stage. Each
+stage runs as **one** subprocess -- the model is loaded once, every item
+needing that stage is processed in order, then the subprocess exits and
+unloads before the next stage starts. ``--batch-size`` controls internal
+chunking inside the worker only (flushing results/progress every N items;
+0 means all items in one internal chunk), not subprocess boundaries.
 Order is always stage-major across the whole collected set:
-``all items step1 (chunked) -> all items step2 (chunked) -> all items step3
-(chunked)``. Step2 never starts until every step1 chunk is finished, and
-step3 never starts until every step2 chunk is finished.
+``all items step1 -> all items step2 -> all items step3``. Step2 never
+starts until the single step1 subprocess is finished, and step3 never starts
+until the single step2 subprocess is finished. The worker atomically updates
+the results file after each internal chunk (and at the end) so partial
+progress survives a crash; if a stage subprocess dies the orchestrator reads
+the partial results, keeps successes, and marks remaining items failed.
 """
 
 from __future__ import annotations
@@ -189,14 +194,17 @@ def _log_batch_child_failure(stage: str, returncode, stderr, stdout) -> None:
 
 
 def _run_batch_stage(stage: str, manifest_items: list[dict], env=None,
-                     language: str = "tl", model=None) -> dict[str, tuple[bool, str | None]]:
-    """Run one stage for a batch of items; one model load per call.
+                     language: str = "tl", model=None, batch_size: int = 32) -> dict[str, tuple[bool, str | None]]:
+    """Run one stage for a batch of items; one model load per stage.
 
     ``manifest_items`` entries carry ``key`` plus stage I/O paths:
     step1 needs ``audio``/``output``; step2 adds ``duration``; step3 needs
-    ``whisper``/``nemotron``/``output``.  Returns ``{key: (ok, message)}``.
-    Per-item failures are recorded in the results file (exit 0); a non-zero
-    exit (e.g. model-load failure) raises and the caller fails the manifest.
+    ``whisper``/``nemotron``/``output``.  ``batch_size`` controls the worker's
+    internal chunking/flushing only, not subprocess boundaries. Returns
+    ``{key: (ok, message)}``.  Per-item failures are recorded in the results
+    file (exit 0); a non-zero exit (e.g. model-load failure) raises and the
+    caller fails unprocessed items.  On a crash the partial results file is
+    read before the temp dir is cleaned so successes are preserved.
     """
     with tempfile.TemporaryDirectory(prefix=f"transcript-{stage}-") as tmp:
         tmp_path = Path(tmp)
@@ -207,7 +215,8 @@ def _run_batch_stage(stage: str, manifest_items: list[dict], env=None,
         command = [sys.executable, str(BASE / "batch_worker.py"),
                    "--stage", stage,
                    "--manifest", str(manifest_path),
-                   "--results", str(results_path)]
+                   "--results", str(results_path),
+                   "--batch-size", str(batch_size)]
         if stage == "step1":
             command += ["--language", language]
         else:
@@ -223,6 +232,27 @@ def _run_batch_stage(stage: str, manifest_items: list[dict], env=None,
             # was previously only emitted at DEBUG on success, so engine-core
             # failures (e.g. RuntimeError from fork+CUDA) were invisible.
             _log_batch_child_failure(stage, exc.returncode, exc.stderr, exc.stdout)
+            # Preserve partial results flushed at chunk boundaries inside the
+            # worker; attach to the exception so the orchestrator can keep
+            # successes and mark only the remainder failed.
+            if results_path.is_file():
+                try:
+                    partial = json.loads(results_path.read_text(encoding="utf-8"))
+                    if isinstance(partial, list):
+                        exc.partial_outcomes = {  # type: ignore[attr-defined]
+                            e["key"]: (bool(e["ok"]), e.get("message"))
+                            for e in partial if isinstance(e, dict) and "key" in e
+                        }
+                        exc.partial_list = partial  # type: ignore[attr-defined]
+                except Exception as exc_parse:  # noqa: BLE001
+                    LOG.warning(
+                        "Failed to parse partial results %s: %s",
+                        results_path,
+                        exc_parse,
+                        exc_info=True,
+                    )
+                    # Fallback: no partial_outcomes attached; caller will
+                    # treat all items as batch-failed.
             raise
         if result.returncode != 0:  # defensive: non-zero without check=True
             _log_batch_child_failure(stage, result.returncode, result.stderr, result.stdout)
@@ -307,12 +337,6 @@ class _Item:
     message: str | None = None
 
 
-def _chunk(items: list, batch_size: int) -> list[list]:
-    if batch_size and batch_size > 0:
-        return [items[i:i + batch_size] for i in range(0, len(items), batch_size)]
-    return [items] if items else []
-
-
 @app.command()
 def run(
     inputs: list[str] = typer.Argument(
@@ -347,9 +371,10 @@ def run(
     ),
     batch_size: int = typer.Option(
         32, "--batch-size", min=0,
-        help="Items per chunk within each stage (stage-major order: all of step1, "
-        "then all of step2, then all of step3). Defaults to 32; 0 means all "
-        "eligible items for that stage in one chunk.",
+        help="Internal chunk size inside each stage subprocess for flushing "
+             "results/progress (stage-major order: all of step1, then all of "
+             "step2, then all of step3). One model load per stage. Defaults "
+             "to 32; 0 means all items for that stage in one internal chunk.",
     ),
     log_level: str | None = typer.Option(
         None, "--log-level", help="Override the logging level for this run."
@@ -434,12 +459,11 @@ def run(
         write_rows(merged)
 
     # Stage-major order across the whole collected set: run step1 over ALL
-    # items (chunked by batch_size), then step2 over ALL eligible items
-    # (chunked), then step3 over ALL eligible items (chunked). A later stage
-    # never starts until every chunk of the earlier stage is finished.
-    # Per-item failures skip downstream stages; clean/cached stages are
-    # excluded from each stage's manifests. One subprocess/model load runs
-    # per stage per chunk, with an atomic parquet persist after each chunk.
+    # items, then step2 over ALL eligible items, then step3 over ALL eligible
+    # items. A later stage never starts until the earlier stage's single
+    # subprocess is finished. One subprocess/model load runs per stage; the
+    # stage's temp dir holds all per-item files and the manifest. The worker
+    # flushes results after each internal chunk (controlled by batch_size).
     for item in work_items:
         # Interim row: not complete until all dirty stages have run.
         pending_rows[item.spec.path] = make_row(
@@ -453,110 +477,151 @@ def run(
         needing_all = [it for it in work_items if not it.failed and stage in it.dirty]
         if not needing_all:
             continue
-        chunks = _chunk(needing_all, batch_size)
-        LOG.info("STAGE %s: %d item(s) in %d chunk(s) (batch-size %d)",
-                 stage, len(needing_all), len(chunks), batch_size)
-        for chunk_index, chunk in enumerate(chunks):
-            LOG.info("BATCH %s %d/%d: %d item(s)",
-                     stage, chunk_index + 1, len(chunks), len(chunk))
-            with tempfile.TemporaryDirectory(prefix="transcript-batch-") as batch_dir:
-                work = Path(batch_dir)
-                # Per-item files for this stage chunk only. Step payloads
-                # from earlier stages (or the cache) are re-materialized
-                # from item.steps so the stage join has its inputs on disk;
-                # earlier chunk temp dirs are already gone at this point.
-                paths: dict[str, dict[str, Path]] = {}
-                for idx, item in enumerate(chunk):
-                    item_dir = work / f"item-{idx}"
-                    item_dir.mkdir(parents=True, exist_ok=True)
-                    item_paths = {
-                        "step1": item_dir / "whisper.json",
-                        "step2": item_dir / "nemotron.json",
-                        "step3": item_dir / "final.json",
-                    }
-                    paths[item.spec.path] = item_paths
-                    if stage == "step3":
-                        if item.steps.get("step1"):
-                            item_paths["step1"].write_text(item.steps["step1"], encoding="utf-8")
-                        if item.steps.get("step2"):
-                            item_paths["step2"].write_text(item.steps["step2"], encoding="utf-8")
+        LOG.info("STAGE %s: %d item(s) (batch-size %d) -> one subprocess, one model load",
+                 stage, len(needing_all), batch_size)
+        with tempfile.TemporaryDirectory(prefix="transcript-batch-") as batch_dir:
+            work = Path(batch_dir)
+            # One temp dir per stage. Per-item files for the stage are
+            # materialized here; step payloads from earlier stages (or the
+            # cache) are re-materialized from item.steps so the stage join
+            # has its inputs on disk.
+            paths: dict[str, dict[str, Path]] = {}
+            for idx, item in enumerate(needing_all):
+                item_dir = work / f"item-{idx}"
+                item_dir.mkdir(parents=True, exist_ok=True)
+                item_paths = {
+                    "step1": item_dir / "whisper.json",
+                    "step2": item_dir / "nemotron.json",
+                    "step3": item_dir / "final.json",
+                }
+                paths[item.spec.path] = item_paths
+                if stage == "step3":
+                    if item.steps.get("step1"):
+                        item_paths["step1"].write_text(item.steps["step1"], encoding="utf-8")
+                    if item.steps.get("step2"):
+                        item_paths["step2"].write_text(item.steps["step2"], encoding="utf-8")
 
-                manifest: list[dict] = []
-                for it in chunk:
-                    p = paths[it.spec.path]
-                    if stage == "step1":
-                        manifest.append({"key": it.spec.path, "audio": str(it.audio),
-                                         "output": str(p["step1"])})
-                    elif stage == "step2":
-                        manifest.append({"key": it.spec.path, "audio": str(it.audio),
-                                         "output": str(p["step2"]),
-                                         "duration": it.duration})
-                    else:
-                        manifest.append({"key": it.spec.path,
-                                         "whisper": str(p["step1"]),
-                                         "nemotron": str(p["step2"]),
-                                         "output": str(p["step3"])})
-                env = env_nemo if stage == "step2" else env_other
-                model = (nemotron_model if stage == "step2"
-                         else qwen_model if stage == "step3" else None)
-                try:
-                    outcomes = _run_batch_stage(
-                        stage, manifest, env=env,
-                        language=whisper_language, model=model,
-                    )
-                except Exception as exc:  # noqa: BLE001 - whole-batch failure
-                    message = _error_message(exc)
-                    LOG.error("BATCH %s failed for %d item(s): %s",
-                              stage, len(chunk), message)
-                    for it in chunk:
+            manifest: list[dict] = []
+            for it in needing_all:
+                p = paths[it.spec.path]
+                if stage == "step1":
+                    manifest.append({"key": it.spec.path, "audio": str(it.audio),
+                                     "output": str(p["step1"])})
+                elif stage == "step2":
+                    manifest.append({"key": it.spec.path, "audio": str(it.audio),
+                                     "output": str(p["step2"]),
+                                     "duration": it.duration})
+                else:
+                    manifest.append({"key": it.spec.path,
+                                     "whisper": str(p["step1"]),
+                                     "nemotron": str(p["step2"]),
+                                     "output": str(p["step3"])})
+            env = env_nemo if stage == "step2" else env_other
+            model = (nemotron_model if stage == "step2"
+                     else qwen_model if stage == "step3" else None)
+            try:
+                outcomes = _run_batch_stage(
+                    stage, manifest, env=env,
+                    language=whisper_language, model=model,
+                    batch_size=batch_size,
+                )
+            except Exception as exc:  # noqa: BLE001 - whole-stage failure (or crash after partial flush)
+                message = _error_message(exc)
+                LOG.error("BATCH %s failed for %d item(s): %s",
+                          stage, len(needing_all), message)
+                partial = getattr(exc, "partial_outcomes", None)
+                if isinstance(partial, dict) and partial:
+                    # Keep successes flushed before the crash; mark only the
+                    # remainder/unprocessed as batch-failed.
+                    for it in needing_all:
+                        key = it.spec.path
+                        if key in partial:
+                            ok, msg = partial[key]
+                            if ok:
+                                target = paths[key][stage]
+                                try:
+                                    if not target.is_file():
+                                        raise RuntimeError(f"Stage {stage} produced no output: {target}")
+                                    it.steps[stage] = canonical_json(read_json(target))
+                                    LOG.info("OK %s [%s] (partial)", key, stage)
+                                    # Mark pending row as intermediate or final
+                                    remaining = [s for s in it.dirty
+                                                 if STAGES.index(s) > STAGES.index(stage)]
+                                    if remaining:
+                                        pending_rows[key] = make_row(
+                                            it.spec, it.digest, dict(it.steps), False,
+                                            "interrupted: batch did not complete (rerun to resume)",
+                                            provenance)
+                                    else:
+                                        pending_rows[key] = make_row(
+                                            it.spec, it.digest, dict(it.steps), True, None, provenance)
+                                        LOG.info("OK %s", key)
+                                    continue
+                                except Exception as exc2:  # noqa: BLE001
+                                    it.failed = True
+                                    it.message = f"{key} [{stage}]: {_error_message(exc2)}"
+                            else:
+                                it.failed = True
+                                it.message = f"{key} [{stage}]: {msg}"
+                            LOG.error("FAILED %s: %s", key, it.message)
+                            pending_rows[key] = make_row(
+                                it.spec, it.digest, dict(it.steps), False, it.message, provenance)
+                        else:
+                            it.failed = True
+                            it.message = f"{key} [{stage} batch]: {message}"
+                            LOG.error("FAILED %s: %s", key, it.message)
+                            pending_rows[key] = make_row(
+                                it.spec, it.digest, dict(it.steps), False, it.message, provenance)
+                else:
+                    for it in needing_all:
                         it.failed = True
                         it.message = f"{it.spec.path} [{stage} batch]: {message}"
                         LOG.error("FAILED %s: %s", it.spec.path, it.message)
                         pending_rows[it.spec.path] = make_row(
                             it.spec, it.digest, dict(it.steps), False, it.message, provenance)
-                    _persist()
-                    continue
-                for it in chunk:
-                    outcome = outcomes.get(it.spec.path)
-                    if outcome is None:
-                        it.failed = True
-                        it.message = f"{it.spec.path} [{stage}]: missing batch result"
-                        LOG.error("FAILED %s: %s", it.spec.path, it.message)
-                        continue
-                    ok, message = outcome
-                    if not ok:
-                        it.failed = True
-                        it.message = f"{it.spec.path} [{stage}]: {message}"
-                        LOG.error("FAILED %s: %s", it.spec.path, it.message)
-                        continue
-                    target = paths[it.spec.path][stage]
-                    try:
-                        if not target.is_file():
-                            raise RuntimeError(f"Stage {stage} produced no output: {target}")
-                        it.steps[stage] = canonical_json(read_json(target))
-                        LOG.info("OK %s [%s]", it.spec.path, stage)
-                    except Exception as exc:  # noqa: BLE001 - per-item failure
-                        it.failed = True
-                        it.message = f"{it.spec.path} [{stage}]: {_error_message(exc)}"
-                        LOG.error("FAILED %s: %s", it.spec.path, it.message)
-                # Refresh interim/final rows for this chunk, then persist.
-                for it in chunk:
-                    if it.failed:
-                        pending_rows[it.spec.path] = make_row(
-                            it.spec, it.digest, dict(it.steps), False, it.message, provenance)
-                    else:
-                        remaining = [s for s in it.dirty
-                                     if STAGES.index(s) > STAGES.index(stage)]
-                        if remaining:
-                            pending_rows[it.spec.path] = make_row(
-                                it.spec, it.digest, dict(it.steps), False,
-                                "interrupted: batch did not complete (rerun to resume)",
-                                provenance)
-                        else:
-                            pending_rows[it.spec.path] = make_row(
-                                it.spec, it.digest, dict(it.steps), True, None, provenance)
-                            LOG.info("OK %s", it.spec.path)
                 _persist()
+                continue
+            for it in needing_all:
+                outcome = outcomes.get(it.spec.path)
+                if outcome is None:
+                    it.failed = True
+                    it.message = f"{it.spec.path} [{stage}]: missing batch result"
+                    LOG.error("FAILED %s: %s", it.spec.path, it.message)
+                    continue
+                ok, message = outcome
+                if not ok:
+                    it.failed = True
+                    it.message = f"{it.spec.path} [{stage}]: {message}"
+                    LOG.error("FAILED %s: %s", it.spec.path, it.message)
+                    continue
+                target = paths[it.spec.path][stage]
+                try:
+                    if not target.is_file():
+                        raise RuntimeError(f"Stage {stage} produced no output: {target}")
+                    it.steps[stage] = canonical_json(read_json(target))
+                    LOG.info("OK %s [%s]", it.spec.path, stage)
+                except Exception as exc:  # noqa: BLE001 - per-item failure
+                    it.failed = True
+                    it.message = f"{it.spec.path} [{stage}]: {_error_message(exc)}"
+                    LOG.error("FAILED %s: %s", it.spec.path, it.message)
+            # Refresh interim/final rows for this stage, then persist.
+            for it in needing_all:
+                if it.failed:
+                    pending_rows[it.spec.path] = make_row(
+                        it.spec, it.digest, dict(it.steps), False, it.message, provenance)
+                else:
+                    remaining = [s for s in it.dirty
+                                 if STAGES.index(s) > STAGES.index(stage)]
+                    if remaining:
+                        pending_rows[it.spec.path] = make_row(
+                            it.spec, it.digest, dict(it.steps), False,
+                            "interrupted: batch did not complete (rerun to resume)",
+                            provenance)
+                    else:
+                        pending_rows[it.spec.path] = make_row(
+                            it.spec, it.digest, dict(it.steps), True, None, provenance)
+                        LOG.info("OK %s", it.spec.path)
+            _persist()
 
     final_work_rows = list(pending_rows.values())
     merged = merge_rows(existing, cached_rows + early_rows + final_work_rows)

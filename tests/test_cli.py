@@ -26,7 +26,7 @@ def cli_env(tmp_path, monkeypatch, wav_file):
     monkeypatch.setattr(main, "_validate_audio", lambda audio: SimpleNamespace(duration=1.0))
     calls: list[tuple] = []
 
-    def fake_batch(stage, manifest_items, env=None, language="tl", model=None):
+    def fake_batch(stage, manifest_items, env=None, language="tl", model=None, batch_size=32, **kwargs):
         calls.append((stage, [m["key"] for m in manifest_items]))
         outcomes = {}
         for item in manifest_items:
@@ -91,7 +91,7 @@ def test_one_failing_item_does_not_abort_the_batch(cli_env, monkeypatch):
     original = main._run_batch_stage
     long_wav = fixture.long_wav
 
-    def failing_batch(stage, manifest_items, env=None, language="tl", model=None):
+    def failing_batch(stage, manifest_items, env=None, language="tl", model=None, batch_size=32, **kwargs):
         if stage == "step2":
             # Fail step2 for the local wav only; succeed for the remote URL.
             long_key = str(long_wav.resolve())
@@ -105,7 +105,7 @@ def test_one_failing_item_does_not_abort_the_batch(cli_env, monkeypatch):
                     outcomes[item["key"]] = (True, None)
             fixture.calls.append((stage, [m["key"] for m in manifest_items]))
             return outcomes
-        return original(stage, manifest_items, env=env, language=language, model=model)
+        return original(stage, manifest_items, env=env, language=language, model=model, batch_size=batch_size)
 
     monkeypatch.setattr(main, "_run_batch_stage", failing_batch)
     result = fixture.runner.invoke(main.app, ["run", str(fixture.long_wav), str(fixture.listing)])
@@ -130,18 +130,14 @@ def test_batch_size_chunks_items_into_separate_model_loads(cli_env):
         "run", str(env.long_wav), str(env.listing), "--batch-size", "1",
     ])
     assert result.exit_code == 0, result.output
-    # Stage-major: two items x three stages, one item per chunk = six loads.
-    assert len(env.calls) == 6
-    assert [s for s, _ in env.calls] == ["step1", "step1", "step2", "step2", "step3", "step3"]
-    assert all(len(keys) == 1 for _, keys in env.calls)
-    # No step2 call happens before all step1 calls complete, and no step3
-    # call happens before all step2 calls complete.
-    first_step2 = next(i for i, (s, _) in enumerate(env.calls) if s == "step2")
-    last_step1 = max(i for i, (s, _) in enumerate(env.calls) if s == "step1")
-    assert first_step2 > last_step1
-    first_step3 = next(i for i, (s, _) in enumerate(env.calls) if s == "step3")
-    last_step2 = max(i for i, (s, _) in enumerate(env.calls) if s == "step2")
-    assert first_step3 > last_step2
+    # New semantics: one subprocess per stage regardless of --batch-size;
+    # batch-size controls only internal flushing inside the worker.
+    assert len(env.calls) == 3
+    assert [s for s, _ in env.calls] == ["step1", "step2", "step3"]
+    assert all(len(keys) == 2 for _, keys in env.calls)
+    # No step2 call happens before step1 completes, and no step3 before step2.
+    assert [s for s, _ in env.calls].index("step2") > [s for s, _ in env.calls].index("step1")
+    assert [s for s, _ in env.calls].index("step3") > [s for s, _ in env.calls].index("step2")
     rows = {r["path"]: r for r in store.read_rows()}
     assert len(rows) == 2
     assert all(r["success"] for r in rows.values())
@@ -153,26 +149,18 @@ def test_default_batch_size_chunks_at_32(cli_env, wav_file):
 
     result = env.runner.invoke(main.app, ["run"] + [str(w) for w in wavs])
     assert result.exit_code == 0, result.output
-    # Stage-major default batch-size 32: 33 items -> [32, 1] chunks within
-    # each stage = 6 model loads ordered step1,step1,step2,step2,step3,step3.
-    assert len(env.calls) == 6
-    assert [s for s, _ in env.calls] == ["step1", "step1", "step2", "step2", "step3", "step3"]
-    assert [len(keys) for _, keys in env.calls] == [32, 1, 32, 1, 32, 1]
-    for stage in ("step1", "step2", "step3"):
-        assert [len(keys) for s, keys in env.calls if s == stage] == [32, 1]
-    # No step2 call happens before all step1 calls complete (and likewise
-    # no step3 before all step2).
-    first_step2 = next(i for i, (s, _) in enumerate(env.calls) if s == "step2")
-    last_step1 = max(i for i, (s, _) in enumerate(env.calls) if s == "step1")
-    assert first_step2 > last_step1
-    first_step3 = next(i for i, (s, _) in enumerate(env.calls) if s == "step3")
-    last_step2 = max(i for i, (s, _) in enumerate(env.calls) if s == "step2")
-    assert first_step3 > last_step2
+    # New semantics: one subprocess per stage; default --batch-size 32 does
+    # NOT create per-chunk subprocesses. Each stage manifest contains all 33
+    # items; batch-size only controls internal flushing inside the worker.
+    assert len(env.calls) == 3
+    assert [s for s, _ in env.calls] == ["step1", "step2", "step3"]
+    assert all(len(keys) == 33 for _, keys in env.calls)
     rows = {r["path"]: r for r in store.read_rows()}
     assert len(rows) == 33
     assert all(r["success"] for r in rows.values())
 
-    # Explicit --batch-size 0 still means all items in one batch.
+    # Explicit --batch-size 0 still means all items in one internal chunk;
+    # subprocess count stays 3 with 33-item manifests.
     env.calls.clear()
     result = env.runner.invoke(
         main.app, ["run"] + [str(w) for w in wavs] + ["--batch-size", "0", "--force"]
@@ -254,3 +242,65 @@ def test_serve_and_install_still_dispatch_helper_scripts(monkeypatch):
     assert runner.invoke(main.app, ["serve", "--gpu", "1"]).exit_code == 0
     assert runner.invoke(main.app, ["install"]).exit_code == 0
     assert called == ["start_nemotron_server.sh", "reinstall_env.sh"]
+
+
+def test_stage_subprocess_crash_preserves_partial_results_and_marks_remainder_failed(
+    cli_env, wav_file, monkeypatch
+):
+    """A stage crash flushes at chunk boundaries; successes are kept, remainder fails."""
+    import subprocess
+
+    env = cli_env
+    wavs = [wav_file(f"crash/{i}.wav", 1.0) for i in range(3)]
+    keys = [str(w.resolve()) for w in wavs]
+
+    # Preserve original fake for non-crashing stages.
+    original_fake = env.calls  # list, but we will replace the function
+
+    def crashing_batch(stage, manifest_items, env=None, language="tl", model=None, batch_size=32, **kwargs):
+        # Manifest is built in stage order; verify batch_size is forwarded.
+        assert batch_size in (32, 1, 0)
+        env_fixture = cli_env  # avoid shadowing env param
+        env_fixture.calls.append((stage, [m["key"] for m in manifest_items]))
+        if stage == "step2":
+            # Simulate: worker processed first item, flushed, then died.
+            first = manifest_items[0]
+            Path(first["output"]).write_text(json.dumps({"stage": stage}), encoding="utf-8")
+            partial = [{"key": first["key"], "ok": True, "message": None}]
+            err = subprocess.CalledProcessError(1, ["batch_worker"], stderr="worker boom")
+            err.partial_outcomes = {first["key"]: (True, None)}  # type: ignore[attr-defined]
+            err.partial_list = partial  # type: ignore[attr-defined]
+            raise err
+        # step1 and step3 behave normally
+        outcomes = {}
+        for item in manifest_items:
+            Path(item["output"]).write_text(json.dumps({"stage": stage}), encoding="utf-8")
+            outcomes[item["key"]] = (True, None)
+        return outcomes
+
+    monkeypatch.setattr(main, "_run_batch_stage", crashing_batch)
+
+    result = env.runner.invoke(main.app, ["run"] + [str(w) for w in wavs])
+    assert result.exit_code == 0, result.output
+
+    rows = {r["path"]: r for r in store.read_rows()}
+    assert len(rows) == 3
+    # First key had step2 partial success; it should have step1 and step2, and after step3 it completes.
+    assert json.loads(rows[keys[0]]["step1"]) == {"stage": "step1"}
+    assert json.loads(rows[keys[0]]["step2"]) == {"stage": "step2"}
+    assert rows[keys[0]]["success"] is True  # survived to step3
+    # Remaining two items never completed step2; marked failed with batch error.
+    for k in keys[1:]:
+        assert rows[k]["success"] is False
+        assert "worker boom" in rows[k]["message"] or "batch" in rows[k]["message"]
+        assert json.loads(rows[k]["step1"]) == {"stage": "step1"}
+        assert rows[k]["step2"] is None
+        assert rows[k]["step3"] is None
+    # Failed step2 items excluded from step3: only the survivor reached step3.
+    step3_keys = [keys for stage, keys in env.calls if stage == "step3"]
+    assert len(step3_keys) == 1
+    assert step3_keys[0] == [keys[0]]
+
+    # Parquet was persisted after the partial (crash) and after stages.
+    # At minimum: interim + step1 + step2(partial) + step3 + final = 5 writes.
+    # We already asserted that via other tests; no need to count here.

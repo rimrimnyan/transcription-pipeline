@@ -67,3 +67,50 @@ def test_step3_loads_once_and_writes_outputs(tmp_path, monkeypatch):
     assert len(loads) == 1
     assert outcomes == [{"key": "a", "ok": True, "message": None}]
     assert json.loads(out.read_text(encoding="utf-8"))["ok"] is True
+
+
+def test_step1_batch_size_32_loads_once_and_flushes_at_chunk_boundaries(tmp_path, monkeypatch):
+    """33 items with --batch-size 32 loads the model once and flushes after each chunk."""
+    from pipeline import whisper_worker
+
+    loads = []
+    monkeypatch.setattr(whisper_worker, "load_model",
+                        lambda language: loads.append(language) or object())
+    monkeypatch.setattr(whisper_worker, "transcribe_with_model",
+                        lambda model, audio, language: {"text": "ok", "language": language})
+
+    flush_sizes: list[int] = []
+    orig = batch_worker._atomic_write_results
+
+    def counting(path, outcomes):
+        flush_sizes.append(len(outcomes))
+        return orig(path, outcomes)
+
+    monkeypatch.setattr(batch_worker, "_atomic_write_results", counting)
+
+    items = []
+    for i in range(33):
+        out = tmp_path / f"out{i}.json"
+        items.append({"key": f"k{i:02d}", "audio": str(tmp_path / f"a{i}.wav"), "output": str(out)})
+    manifest = tmp_path / "manifest.json"
+    results = tmp_path / "results.json"
+    manifest.write_text(json.dumps(items), encoding="utf-8")
+
+    outcomes = batch_worker.run_manifest("step1", manifest, results, language="tl", batch_size=32)
+
+    assert len(loads) == 1, "model loaded exactly once for the whole manifest"
+    assert len(outcomes) == 33
+    assert all(o["ok"] for o in outcomes)
+    # Flush after first internal chunk (32) and at the end (33).
+    assert flush_sizes == [32, 33]
+    # Results file contains all outcomes after final flush.
+    written = json.loads(results.read_text(encoding="utf-8"))
+    assert len(written) == 33
+
+    # batch-size 0 means one internal chunk: single flush at the end.
+    flush_sizes.clear()
+    results2 = tmp_path / "results2.json"
+    outcomes2 = batch_worker.run_manifest("step1", manifest, results2, language="tl", batch_size=0)
+    assert len(loads) == 2
+    assert flush_sizes == [33]
+    assert len(json.loads(results2.read_text(encoding="utf-8"))) == 33

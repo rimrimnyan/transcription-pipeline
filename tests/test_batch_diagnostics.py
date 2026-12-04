@@ -81,3 +81,67 @@ def test_error_message_keeps_item_message_short():
     assert "root cause line" in message
     assert "filler line 0" not in message
     assert len(message) <= 2500
+
+
+def test_run_batch_stage_extracts_partial_results_from_disk_on_crash(
+    caplog, monkeypatch
+):
+    """Real _run_batch_stage must read flushed partial results.json from disk."""
+    import json
+    from pathlib import Path
+
+    partial = [
+        {"key": "a", "ok": True, "message": None},
+        {"key": "b", "ok": False, "message": "oops"},
+    ]
+
+    def fake_run(cmd, cwd=None, env=None, capture_output=None, text=None, check=None):
+        # Find --results path and simulate worker flushing before crash.
+        assert "--results" in cmd
+        results_path = Path(cmd[cmd.index("--results") + 1])
+        results_path.write_text(json.dumps(partial), encoding="utf-8")
+        raise subprocess.CalledProcessError(1, cmd, stderr="worker boom", output="out")
+
+    monkeypatch.setattr(main.subprocess, "run", fake_run)
+    with caplog.at_level(logging.ERROR, logger="transcript"):
+        with pytest.raises(subprocess.CalledProcessError) as excinfo:
+            main._run_batch_stage(
+                "step1",
+                [
+                    {"key": "a", "audio": "a.wav", "output": "a.json"},
+                    {"key": "b", "audio": "b.wav", "output": "b.json"},
+                    {"key": "c", "audio": "c.wav", "output": "c.json"},
+                ],
+                env={},
+            )
+    # Partial successes are attached from the on-disk file, not hand-crafted.
+    assert hasattr(excinfo.value, "partial_outcomes")
+    assert excinfo.value.partial_outcomes == {"a": (True, None), "b": (False, "oops")}
+    assert hasattr(excinfo.value, "partial_list")
+    assert excinfo.value.partial_list == partial
+    # 'c' was not flushed, so not in partial.
+    assert "c" not in excinfo.value.partial_outcomes
+
+
+def test_run_batch_stage_logs_warning_on_corrupt_partial_results(
+    caplog, monkeypatch
+):
+    """Corrupt results.json should log a warning and not attach partial_outcomes."""
+    from pathlib import Path
+
+    def fake_run(cmd, cwd=None, env=None, capture_output=None, text=None, check=None):
+        results_path = Path(cmd[cmd.index("--results") + 1])
+        results_path.write_text("not-json{{{", encoding="utf-8")
+        raise subprocess.CalledProcessError(1, cmd, stderr="boom", output="out")
+
+    monkeypatch.setattr(main.subprocess, "run", fake_run)
+    with caplog.at_level(logging.WARNING, logger="transcript"):
+        with pytest.raises(subprocess.CalledProcessError) as excinfo:
+            main._run_batch_stage(
+                "step1",
+                [{"key": "a", "audio": "a.wav", "output": "a.json"}],
+                env={},
+            )
+    assert not hasattr(excinfo.value, "partial_outcomes")
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("Failed to parse partial results" in r.getMessage() for r in warnings)

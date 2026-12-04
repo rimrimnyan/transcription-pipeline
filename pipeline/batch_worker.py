@@ -1,10 +1,15 @@
 """Batch stage runner: load one model once, process a manifest of items.
 
-The orchestrator (``pipeline/main.py``) builds one manifest per (batch, stage)
-containing only items that need that stage, runs this script as a subprocess,
-and reads the per-item results file.  Per-item failures are recorded in the
-results file and the process still exits 0; only a bad manifest or a model-load
-failure exits non-zero (the orchestrator then fails every item in the manifest).
+The orchestrator (``pipeline/main.py``) builds one manifest per stage
+containing **all** items that need that stage, runs this script once per stage
+as a subprocess, and reads the per-item results file.  ``--batch-size``
+controls internal chunking/flushing only: the model is still loaded once,
+every item in the manifest is processed in order, per-item outputs are written
+incrementally, and the results file is atomically updated after each internal
+chunk and at the end so partial progress survives a crash.  Per-item failures
+are recorded in the results file and the process still exits 0; only a bad
+manifest or a model-load failure exits non-zero (the orchestrator then fails
+every unprocessed item in the manifest).
 
 Manifest format (JSON list):
   step1: {"key": str, "audio": str, "output": str}
@@ -82,9 +87,18 @@ def _run_step3_item(model, item: dict, max_tokens: int) -> None:
     write_json(Path(item["output"]), data)
 
 
+def _atomic_write_results(path: Path, outcomes: list[dict]) -> None:
+    """Atomically write the results JSON so a crash cannot leave a half-written file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(outcomes, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
 def run_manifest(stage: str, manifest: Path, results: Path,
                  language: str = "tl", model: str | None = None,
-                 max_tokens: int = 0) -> list[dict]:
+                 max_tokens: int = 0, batch_size: int = 32) -> list[dict]:
     items = json.loads(Path(manifest).read_text(encoding="utf-8"))
     if not isinstance(items, list):
         raise ValueError(f"Manifest must be a JSON list: {manifest}")
@@ -103,7 +117,15 @@ def run_manifest(stage: str, manifest: Path, results: Path,
         raise ValueError(f"Unknown stage: {stage}")
 
     outcomes: list[dict] = []
-    for item in items:
+
+    def _should_flush(idx: int) -> bool:
+        # 1-based index; flush after each internal chunk and at the end.
+        count = idx + 1
+        if batch_size and batch_size > 0:
+            return (count % batch_size == 0) or (count == len(items))
+        return count == len(items)
+
+    for idx, item in enumerate(items):
         key = item.get("key", "?")
         try:
             if stage == "step1":
@@ -124,8 +146,11 @@ def run_manifest(stage: str, manifest: Path, results: Path,
             except OSError:
                 pass
             print(f"{stage} FAILED {key}: {detail}", flush=True)
-    Path(results).write_text(json.dumps(outcomes, ensure_ascii=False, indent=2) + "\n",
-                             encoding="utf-8")
+        if _should_flush(idx):
+            _atomic_write_results(Path(results), outcomes)
+    # Empty manifest: still produce an (empty) results file.
+    if not items:
+        _atomic_write_results(Path(results), outcomes)
     failed = sum(1 for o in outcomes if not o["ok"])
     print(f"{stage}: {len(outcomes) - failed} ok, {failed} failed -> {results}", flush=True)
     return outcomes
@@ -139,10 +164,13 @@ def main(argv=None) -> None:
     parser.add_argument("--language", default="tl")
     parser.add_argument("--model", default=None)
     parser.add_argument("--max-tokens", type=int, default=0)
+    parser.add_argument("--batch-size", type=int, default=32,
+                        help="Internal chunk size for flushing results/progress; "
+                             "0 means one chunk (flush only at the end).")
     args = parser.parse_args(argv)
     run_manifest(args.stage, args.manifest, args.results,
                  language=args.language, model=args.model,
-                 max_tokens=args.max_tokens)
+                 max_tokens=args.max_tokens, batch_size=args.batch_size)
 
 
 if __name__ == "__main__":
