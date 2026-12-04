@@ -213,6 +213,7 @@ overrides==7.7.0
 packaging==26.4
 pandas==2.2.3
 partial-json-parser==0.2.1.1.post7
+peft==0.22.0
 pillow==13.0.0
 platformdirs==4.14.9
 pluggy==1.7.0
