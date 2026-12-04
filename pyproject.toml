@@ -1,0 +1,30 @@
+[project]
+name = "transcript"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "docling[asr]>=2.145.0",
+    "hydra-core>=1.3.8",
+    "librosa>=1.0.0",
+    "numba>=0.68.1",
+    "numpy>=2.2.6",
+    "pyannote-audio>=3.4.0",
+    "soundfile>=0.14.0",
+    "torch>=2.14.1",
+    "transformers[torch]",
+    "whisperx>=3.7.2",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu130", marker = "sys_platform == 'linux'" }
+torchaudio = { index = "pytorch-cu130", marker = "sys_platform == 'linux'" }
+torchvision = { index = "pytorch-cu130", marker = "sys_platform == 'linux'" }
+torchcodec = { index = "pytorch-cu130", marker = "sys_platform == 'linux'" }
+transformers = { git = "https://github.com/huggingface/transformers" }
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true

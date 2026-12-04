@@ -1,0 +1,770 @@
+[
+  {
+    "speaker": "SPEAKER_00",
+    "words": [
+      {
+        "text": "Hello",
+        "start": 9.547,
+        "end": 9.708,
+        "align_score": 0.409,
+        "voice_evidence": 0.01
+      }
+    ],
+    "start": 9.547,
+    "end": 9.708,
+    "text": "Hello"
+  },
+  {
+    "speaker": "SPEAKER_01",
+    "words": [
+      {
+        "text": "Hello",
+        "start": 10.168,
+        "end": 13.17,
+        "align_score": 0.272,
+        "voice_evidence": 1.08
+      },
+      {
+        "text": "po",
+        "start": 13.27,
+        "end": 13.33,
+        "align_score": 0.803,
+        "voice_evidence": 0.87
+      },
+      {
+        "text": "Yes",
+        "start": 13.43,
+        "end": 13.851,
+        "align_score": 0.015,
+        "voice_evidence": 0.55
+      },
+      {
+        "text": "po",
+        "start": 13.851,
+        "end": 13.891,
+        "align_score": 0.001,
+        "voice_evidence": 0.37
+      },
+      {
+        "text": "Yes",
+        "start": 13.891,
+        "end": 13.951,
+        "align_score": 0.0,
+        "voice_evidence": 0.33
+      }
+    ],
+    "start": 10.168,
+    "end": 13.951,
+    "text": "Hello po Yes po Yes"
+  },
+  {
+    "speaker": "SPEAKER_00",
+    "words": [
+      {
+        "text": "ma'am",
+        "start": 13.951,
+        "end": 15.432,
+        "align_score": 0.047,
+        "voice_evidence": 0.29
+      }
+    ],
+    "start": 13.951,
+    "end": 15.432,
+    "text": "ma'am"
+  },
+  {
+    "speaker": "SPEAKER_01",
+    "words": [
+      {
+        "text": "Ma,",
+        "start": 16.433,
+        "end": 16.913,
+        "align_score": 0.643,
+        "voice_evidence": 1.1
+      },
+      {
+        "text": "sir,",
+        "start": 17.033,
+        "end": 17.333,
+        "align_score": 0.484,
+        "voice_evidence": 1.31
+      },
+      {
+        "text": "question",
+        "start": 17.374,
+        "end": 17.854,
+        "align_score": 0.622,
+        "voice_evidence": 1.24
+      },
+      {
+        "text": "po",
+        "start": 18.014,
+        "end": 18.094,
+        "align_score": 0.979,
+        "voice_evidence": 1.12
+      },
+      {
+        "text": "Regarding",
+        "start": 18.454,
+        "end": 18.895,
+        "align_score": 0.841,
+        "voice_evidence": 0.95
+      },
+      {
+        "text": "po",
+        "start": 18.975,
+        "end": 19.035,
+        "align_score": 0.954,
+        "voice_evidence": 1.03
+      },
+      {
+        "text": "kay",
+        "start": 19.135,
+        "end": 19.275,
+        "align_score": 0.94,
+        "voice_evidence": 1.09
+      },
+      {
+        "text": "Stripe",
+        "start": 19.335,
+        "end": 19.635,
+        "align_score": 0.759,
+        "voice_evidence": 1.14
+      },
+      {
+        "text": "Limited",
+        "start": 19.715,
+        "end": 20.036,
+        "align_score": 0.944,
+        "voice_evidence": 1.16
+      },
+      {
+        "text": "Corp",
+        "start": 20.496,
+        "end": 20.716,
+        "align_score": 0.713,
+        "voice_evidence": 0.72
+      },
+      {
+        "text": "po",
+        "start": 20.956,
+        "end": 21.016,
+        "align_score": 0.831,
+        "voice_evidence": 0.44
+      },
+      {
+        "text": "Anong",
+        "start": 21.176,
+        "end": 21.277,
+        "align_score": 0.001,
+        "voice_evidence": 0.34
+      }
+    ],
+    "start": 16.433,
+    "end": 21.277,
+    "text": "Ma, sir, question po Regarding po kay Stripe Limited Corp po Anong"
+  },
+  {
+    "speaker": "SPEAKER_00",
+    "words": [
+      {
+        "text": "question?",
+        "start": 21.277,
+        "end": 22.778,
+        "align_score": 0.051,
+        "voice_evidence": 0.37
+      }
+    ],
+    "start": 21.277,
+    "end": 22.778,
+    "text": "question?"
+  },
+  {
+    "speaker": "SPEAKER_01",
+    "words": [
+      {
+        "text": "Ito",
+        "start": 23.879,
+        "end": 24.019,
+        "align_score": 0.609,
+        "voice_evidence": 0.78
+      },
+      {
+        "text": "po",
+        "start": 24.099,
+        "end": 24.179,
+        "align_score": 0.933,
+        "voice_evidence": 0.81
+      },
+      {
+        "text": "yung",
+        "start": 24.239,
+        "end": 24.439,
+        "align_score": 0.253,
+        "voice_evidence": 0.82
+      },
+      {
+        "text": "IDN",
+        "start": 24.559,
+        "end": 25.22,
+        "align_score": 0.576,
+        "voice_evidence": 0.96
+      },
+      {
+        "text": "3-0",
+        "start": 26.612,
+        "end": 27.458,
+        "align_score": 0.01,
+        "voice_evidence": 0.07
+      }
+    ],
+    "start": 23.879,
+    "end": 27.458,
+    "text": "Ito po yung IDN 3-0"
+  },
+  {
+    "speaker": "SPEAKER_00",
+    "words": [
+      {
+        "text": "Saglit",
+        "start": 29.535,
+        "end": 29.877,
+        "align_score": 0.293,
+        "voice_evidence": 1.23
+      },
+      {
+        "text": "naman",
+        "start": 29.877,
+        "end": 30.058,
+        "align_score": 0.092,
+        "voice_evidence": 1.25
+      },
+      {
+        "text": "May",
+        "start": 30.003,
+        "end": 30.205,
+        "align_score": 0.667,
+        "voice_evidence": 1.24
+      },
+      {
+        "text": "email,",
+        "start": 30.286,
+        "end": 30.529,
+        "align_score": 0.59,
+        "voice_evidence": 1.25
+      },
+      {
+        "text": "kagaya",
+        "start": 30.529,
+        "end": 30.772,
+        "align_score": 0.582,
+        "voice_evidence": 1.28
+      },
+      {
+        "text": "email",
+        "start": 30.812,
+        "end": 31.015,
+        "align_score": 0.451,
+        "voice_evidence": 1.31
+      },
+      {
+        "text": "lang",
+        "start": 31.015,
+        "end": 31.156,
+        "align_score": 0.773,
+        "voice_evidence": 1.31
+      },
+      {
+        "text": "Bakit",
+        "start": 31.771,
+        "end": 31.994,
+        "align_score": 0.703,
+        "voice_evidence": 1.1
+      },
+      {
+        "text": "po?",
+        "start": 31.994,
+        "end": 32.035,
+        "align_score": 0.496,
+        "voice_evidence": 1.03
+      },
+      {
+        "text": "Hindi",
+        "start": 32.806,
+        "end": 32.928,
+        "align_score": 0.184,
+        "voice_evidence": 0.52
+      },
+      {
+        "text": "ko",
+        "start": 32.928,
+        "end": 32.968,
+        "align_score": 0.927,
+        "voice_evidence": 0.4
+      },
+      {
+        "text": "pa",
+        "start": 33.009,
+        "end": 33.05,
+        "align_score": 0.98,
+        "voice_evidence": 0.3
+      },
+      {
+        "text": "nakita",
+        "start": 33.09,
+        "end": 33.334,
+        "align_score": 0.824,
+        "voice_evidence": 0.08
+      }
+    ],
+    "start": 29.535,
+    "end": 33.334,
+    "text": "Saglit naman May email, kagaya email lang Bakit po? Hindi ko pa nakita"
+  },
+  {
+    "speaker": "SPEAKER_01",
+    "words": [
+      {
+        "text": "Itatanong",
+        "start": 34.168,
+        "end": 35.074,
+        "align_score": 0.487,
+        "voice_evidence": 0.87
+      },
+      {
+        "text": "ko",
+        "start": 35.115,
+        "end": 35.175,
+        "align_score": 0.486,
+        "voice_evidence": 0.93
+      },
+      {
+        "text": "lang",
+        "start": 35.215,
+        "end": 35.377,
+        "align_score": 0.492,
+        "voice_evidence": 0.96
+      },
+      {
+        "text": "sir",
+        "start": 35.437,
+        "end": 35.558,
+        "align_score": 0.326,
+        "voice_evidence": 1.02
+      },
+      {
+        "text": "If",
+        "start": 35.663,
+        "end": 35.764,
+        "align_score": 0.87,
+        "voice_evidence": 1.07
+      },
+      {
+        "text": "damay",
+        "start": 35.865,
+        "end": 36.147,
+        "align_score": 0.988,
+        "voice_evidence": 1.16
+      },
+      {
+        "text": "po",
+        "start": 36.248,
+        "end": 36.349,
+        "align_score": 0.534,
+        "voice_evidence": 1.21
+      },
+      {
+        "text": "to",
+        "start": 36.429,
+        "end": 36.51,
+        "align_score": 0.995,
+        "voice_evidence": 1.24
+      },
+      {
+        "text": "sa",
+        "start": 36.651,
+        "end": 36.712,
+        "align_score": 0.995,
+        "voice_evidence": 1.26
+      },
+      {
+        "text": "ano",
+        "start": 36.812,
+        "end": 36.933,
+        "align_score": 0.998,
+        "voice_evidence": 1.29
+      },
+      {
+        "text": "natin",
+        "start": 37.014,
+        "end": 37.357,
+        "align_score": 0.998,
+        "voice_evidence": 1.32
+      }
+    ],
+    "start": 34.168,
+    "end": 37.357,
+    "text": "Itatanong ko lang sir If damay po to sa ano natin"
+  },
+  {
+    "speaker": "SPEAKER_00",
+    "words": [
+      {
+        "text": "Anong",
+        "start": 38.351,
+        "end": 38.512,
+        "align_score": 0.98,
+        "voice_evidence": 1.02
+      },
+      {
+        "text": "area",
+        "start": 38.593,
+        "end": 38.815,
+        "align_score": 0.523,
+        "voice_evidence": 1.12
+      },
+      {
+        "text": "ma'am?",
+        "start": 38.855,
+        "end": 39.178,
+        "align_score": 0.363,
+        "voice_evidence": 1.11
+      },
+      {
+        "text": "Anong",
+        "start": 40.928,
+        "end": 41.09,
+        "align_score": 0.997,
+        "voice_evidence": 1.18
+      },
+      {
+        "text": "area",
+        "start": 41.171,
+        "end": 41.353,
+        "align_score": 0.599,
+        "voice_evidence": 1.23
+      },
+      {
+        "text": "siya?",
+        "start": 41.414,
+        "end": 41.515,
+        "align_score": 0.503,
+        "voice_evidence": 1.09
+      }
+    ],
+    "start": 38.351,
+    "end": 41.515,
+    "text": "Anong area ma'am? Anong area siya?"
+  },
+  {
+    "speaker": "SPEAKER_01",
+    "words": [
+      {
+        "text": "Ano",
+        "start": 42.584,
+        "end": 42.706,
+        "align_score": 0.991,
+        "voice_evidence": 0.98
+      },
+      {
+        "text": "kasi",
+        "start": 42.766,
+        "end": 43.009,
+        "align_score": 0.941,
+        "voice_evidence": 1.04
+      },
+      {
+        "text": "siya",
+        "start": 43.09,
+        "end": 43.171,
+        "align_score": 0.312,
+        "voice_evidence": 0.99
+      },
+      {
+        "text": "sir",
+        "start": 43.272,
+        "end": 43.454,
+        "align_score": 0.685,
+        "voice_evidence": 0.9
+      },
+      {
+        "text": "eh",
+        "start": 43.514,
+        "end": 43.777,
+        "align_score": 0.344,
+        "voice_evidence": 0.72
+      },
+      {
+        "text": "Cebu",
+        "start": 44.047,
+        "end": 44.391,
+        "align_score": 0.447,
+        "voice_evidence": 0.62
+      },
+      {
+        "text": "o",
+        "start": 44.553,
+        "end": 44.573,
+        "align_score": 0.971,
+        "voice_evidence": 0.63
+      }
+    ],
+    "start": 42.584,
+    "end": 44.573,
+    "text": "Ano kasi siya sir eh Cebu o"
+  },
+  {
+    "speaker": "SPEAKER_00",
+    "words": [
+      {
+        "text": "Cebu?",
+        "start": 46.255,
+        "end": 46.497,
+        "align_score": 0.083,
+        "voice_evidence": 0.96
+      },
+      {
+        "text": "Forward",
+        "start": 49.228,
+        "end": 49.47,
+        "align_score": 0.565,
+        "voice_evidence": 0.51
+      },
+      {
+        "text": "na",
+        "start": 49.51,
+        "end": 49.571,
+        "align_score": 0.52,
+        "voice_evidence": 0.81
+      },
+      {
+        "text": "lang",
+        "start": 49.631,
+        "end": 49.712,
+        "align_score": 0.963,
+        "voice_evidence": 0.93
+      },
+      {
+        "text": "ma'am",
+        "start": 49.772,
+        "end": 50.115,
+        "align_score": 0.397,
+        "voice_evidence": 1.12
+      },
+      {
+        "text": "Forward",
+        "start": 51.272,
+        "end": 51.514,
+        "align_score": 0.534,
+        "voice_evidence": 1.19
+      },
+      {
+        "text": "na",
+        "start": 51.534,
+        "end": 51.575,
+        "align_score": 0.005,
+        "voice_evidence": 1.13
+      },
+      {
+        "text": "lang",
+        "start": 51.595,
+        "end": 51.696,
+        "align_score": 0.865,
+        "voice_evidence": 1.1
+      },
+      {
+        "text": "Pa-email",
+        "start": 52.791,
+        "end": 53.175,
+        "align_score": 0.691,
+        "voice_evidence": 1.26
+      },
+      {
+        "text": "na",
+        "start": 53.195,
+        "end": 53.235,
+        "align_score": 0.002,
+        "voice_evidence": 1.24
+      },
+      {
+        "text": "lang",
+        "start": 53.235,
+        "end": 53.376,
+        "align_score": 0.0,
+        "voice_evidence": 1.24
+      },
+      {
+        "text": "Para",
+        "start": 53.544,
+        "end": 53.706,
+        "align_score": 0.993,
+        "voice_evidence": 1.21
+      },
+      {
+        "text": "ma-reply",
+        "start": 53.766,
+        "end": 54.231,
+        "align_score": 0.789,
+        "voice_evidence": 1.17
+      },
+      {
+        "text": "na",
+        "start": 54.292,
+        "end": 54.352,
+        "align_score": 0.572,
+        "voice_evidence": 1.18
+      },
+      {
+        "text": "lang",
+        "start": 54.373,
+        "end": 54.474,
+        "align_score": 0.983,
+        "voice_evidence": 1.19
+      },
+      {
+        "text": "namin",
+        "start": 54.534,
+        "end": 54.777,
+        "align_score": 0.99,
+        "voice_evidence": 1.25
+      },
+      {
+        "text": "Para",
+        "start": 55.308,
+        "end": 55.429,
+        "align_score": 0.967,
+        "voice_evidence": 1.35
+      },
+      {
+        "text": "ma-check",
+        "start": 55.49,
+        "end": 55.692,
+        "align_score": 0.373,
+        "voice_evidence": 1.31
+      },
+      {
+        "text": "na",
+        "start": 55.752,
+        "end": 55.813,
+        "align_score": 0.019,
+        "voice_evidence": 1.29
+      },
+      {
+        "text": "lang",
+        "start": 55.813,
+        "end": 55.894,
+        "align_score": 0.036,
+        "voice_evidence": 1.27
+      },
+      {
+        "text": "namin",
+        "start": 55.914,
+        "end": 56.055,
+        "align_score": 0.988,
+        "voice_evidence": 1.26
+      },
+      {
+        "text": "kung",
+        "start": 56.116,
+        "end": 56.237,
+        "align_score": 0.76,
+        "voice_evidence": 1.25
+      },
+      {
+        "text": "Affected",
+        "start": 56.748,
+        "end": 57.071,
+        "align_score": 0.715,
+        "voice_evidence": 1.2
+      },
+      {
+        "text": "talaga",
+        "start": 57.152,
+        "end": 57.374,
+        "align_score": 0.979,
+        "voice_evidence": 0.89
+      },
+      {
+        "text": "siya",
+        "start": 57.434,
+        "end": 57.535,
+        "align_score": 0.923,
+        "voice_evidence": 0.46
+      },
+      {
+        "text": "Mag-reply",
+        "start": 58.931,
+        "end": 59.273,
+        "align_score": 0.597,
+        "voice_evidence": 0.36
+      },
+      {
+        "text": "na",
+        "start": 59.333,
+        "end": 59.394,
+        "align_score": 0.284,
+        "voice_evidence": 0.94
+      },
+      {
+        "text": "lang",
+        "start": 59.434,
+        "end": 59.515,
+        "align_score": 0.438,
+        "voice_evidence": 1.04
+      },
+      {
+        "text": "kami",
+        "start": 59.555,
+        "end": 59.676,
+        "align_score": 0.49,
+        "voice_evidence": 1.12
+      },
+      {
+        "text": "ma'am",
+        "start": 59.696,
+        "end": 59.897,
+        "align_score": 0.195,
+        "voice_evidence": 1.2
+      }
+    ],
+    "start": 46.255,
+    "end": 59.897,
+    "text": "Cebu? Forward na lang ma'am Forward na lang Pa-email na lang Para ma-reply na lang namin Para ma-check na lang namin kung Affected talaga siya Mag-reply na lang kami ma'am"
+  },
+  {
+    "speaker": "SPEAKER_01",
+    "words": [
+      {
+        "text": "Thank",
+        "start": 60.548,
+        "end": 60.81,
+        "align_score": 0.134,
+        "voice_evidence": 0.48
+      },
+      {
+        "text": "you",
+        "start": 60.85,
+        "end": 60.931,
+        "align_score": 0.014,
+        "voice_evidence": 0.82
+      },
+      {
+        "text": "so",
+        "start": 61.012,
+        "end": 61.113,
+        "align_score": 0.155,
+        "voice_evidence": 0.79
+      },
+      {
+        "text": "much",
+        "start": 61.214,
+        "end": 61.637,
+        "align_score": 0.162,
+        "voice_evidence": 0.71
+      }
+    ],
+    "start": 60.548,
+    "end": 61.637,
+    "text": "Thank you so much"
+  }
+]

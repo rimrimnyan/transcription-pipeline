@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.env
+
+# Pipeline outputs and logs
+results/
+*.log
+
+# Sample audio (keep the small text fixtures under tests/fixtures/)
+tests/fixtures/*.wav
