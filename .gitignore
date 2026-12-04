@@ -11,3 +11,4 @@ results/
 
 # Local-only sample fixtures (audio and transcripts)
 tests/fixtures/
+uv.lock
