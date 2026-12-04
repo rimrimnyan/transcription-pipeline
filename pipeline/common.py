@@ -1,15 +1,76 @@
-"""Shared serialization, CTC normalization, and transcript validation."""
+"""Shared serialization, pure orchestration helpers, and transcript validation.
+
+Everything in this module is GPU-free.  The helpers for input expansion, row
+construction and upserting are intentionally side-effect-light so they can be
+unit tested without model weights or a parquet writer.
+"""
+import hashlib
 import json
+import logging
 import re
+import wave
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SOURCE_DIR = Path(__file__).resolve().parent
 NEMOTRON_MODEL = REPO_ROOT / "models/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B"
 QWEN_MODEL = REPO_ROOT / "models/Qwen3.6-35B-A3B"
 
 SPEAKER_RE = re.compile(r"<spk:(\d+)>")
 TOKEN_RE = re.compile(r"\b[\w]+(?:['’][\w]+)*\b", re.UNICODE)
+
+LOG = logging.getLogger(__name__)
+
+# Bump SCHEMA_VERSION when the parquet layout or a serialized stage changes.
+# Bump PIPELINE_VERSION when stage logic changes in a way that invalidates
+# previously computed downstream results.
+SCHEMA_VERSION = 1
+PIPELINE_VERSION = 3
+MIN_DURATION = 0.5
+DOWNLOADS_DIR_NAME = "downloads"
+SOURCE_FILES = (
+    "common.py",
+    "main.py",
+    "store.py",
+    "remote.py",
+    "whisper_worker.py",
+    "nemotron_worker.py",
+    "qwen_worker.py",
+)
+
+# The upsert key.  `hash` is only a staleness column, never part of identity.
+ROW_KEY = "path"
+STAGES = ("step1", "step2", "step3")
+REQUIRED_COLUMNS = (
+    "path", "local_path", "hash", "step1", "step2", "step3", "success", "message",
+)
+PROVENANCE_COLUMNS = (
+    "schema_version",
+    "whisper_language",
+    "nemotron_model",
+    "qwen_model",
+    "pipeline_version",
+    "source_sha256",
+)
+COLUMNS = REQUIRED_COLUMNS + PROVENANCE_COLUMNS
+
+# Which provenance fields invalidate which stage.  A dirty stage invalidates
+# everything downstream of it (see ``dirty_steps``).
+STAGE_PROVENANCE = {
+    "step1": ("whisper_language",),
+    "step2": ("nemotron_model",),
+    "step3": ("qwen_model",),
+}
+STAGE_SOURCES = {
+    # store.py affects every serialized result; remote.py affects the audio
+    # bytes a stage sees for downloaded inputs.
+    "step1": ("common.py", "main.py", "store.py", "remote.py", "whisper_worker.py"),
+    "step2": ("common.py", "main.py", "store.py", "remote.py", "nemotron_worker.py"),
+    "step3": ("common.py", "main.py", "store.py", "remote.py", "qwen_worker.py"),
+}
 
 
 def read_json(path):
@@ -126,3 +187,297 @@ def text_render(turns):
         label = t["speaker"] or "<spk:unknown>"
         lines.append(f"[{t['start']:.2f}-{t['end']:.2f}] {label} {t['text']}")
     return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers for the parquet pipeline (no GPU / model dependencies)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class InputSpec:
+    """One unit of work after expanding CLI inputs.
+
+    ``path`` is the parquet upsert key: an absolute-resolved local path, or a
+    verbatim remote URL.  ``local_path`` is only set for remote inputs, where it
+    names the downloaded audio; it is filled in by the download step.
+    """
+
+    path: str
+    local_path: str | None = None
+    is_remote: bool = False
+
+
+def canonical_json(value) -> str:
+    """Deterministic JSON string used for the serialized stage columns."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def is_url(text: str) -> bool:
+    """Return True for http(s) links (YouTube or any yt-dlp supported site)."""
+    parsed = urlparse(text.strip())
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+
+
+def is_youtube_url(text: str) -> bool:
+    host = urlparse(text.strip()).hostname or ""
+    host = host.lower().removeprefix("www.")
+    return host in ("youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be")
+
+
+def video_id(url: str) -> str:
+    """Deterministic, filesystem-safe cache key for a remote URL.
+
+    YouTube IDs are used verbatim; other URLs get a stable hash of the URL so
+    yt-dlp's other supported sites also have a reusable cache filename.
+    """
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    candidate = None
+    if host == "youtu.be":
+        candidate = parsed.path.lstrip("/").split("/")[0]
+    elif host.endswith("youtube.com"):
+        query = parse_qs(parsed.query).get("v", [])
+        if query:
+            candidate = query[0]
+        else:
+            for prefix in ("embed", "shorts", "live"):
+                marker = f"/{prefix}/"
+                if marker in parsed.path:
+                    candidate = parsed.path.split(marker, 1)[1].split("/")[0]
+                    break
+    if candidate and re.fullmatch(r"[\w-]{6,}", candidate):
+        return candidate
+    return "url-" + hashlib.sha256(url.strip().encode("utf-8")).hexdigest()[:16]
+
+
+def download_cache_path(url: str, download_dir: Path | str) -> Path:
+    """Cache path for a remote URL, e.g. ``downloads/<video-id>.wav``."""
+    return Path(download_dir) / f"{video_id(url)}.wav"
+
+
+def normalize_path(value: str | Path) -> str:
+    """Absolute-resolved local path, or a verbatim URL (the parquet key)."""
+    text = str(value).strip()
+    if is_url(text):
+        return text
+    return str(Path(text).expanduser().resolve())
+
+
+def parse_text_list(text: str) -> list[str]:
+    """Parse a txt input: one link/path per line, no blanks or # comments."""
+    entries = []
+    for line in text.splitlines():
+        item = line.strip()
+        if not item or item.startswith("#"):
+            continue
+        entries.append(item)
+    return entries
+
+
+def read_text_list(path: Path | str) -> list[str]:
+    return parse_text_list(Path(path).read_text(encoding="utf-8"))
+
+
+def _resolve_txt_entry(entry: str, txt_path: Path) -> Path:
+    """Resolve a txt entry relative to CWD, then relative to the txt file."""
+    candidate = Path(entry).expanduser()
+    if candidate.is_absolute() or candidate.exists():
+        return candidate.resolve()
+    return (txt_path.parent / candidate).resolve()
+
+
+def expand_inputs(inputs) -> list[InputSpec]:
+    """Expand CLI inputs into deduplicated work items.
+
+    Supports audio files (.wav), directories (recursive ``*.wav``), txt files
+    (links or paths, one per line), and URLs (remote, downloaded later).  The
+    last occurrence of a duplicate key wins; each duplicate is logged.
+    """
+    found: dict[str, InputSpec] = {}
+    for raw in inputs:
+        text = str(raw).strip()
+        if not text:
+            continue
+        if is_url(text):
+            specs = [InputSpec(path=text, is_remote=True)]
+        else:
+            path = Path(text).expanduser()
+            if path.is_dir():
+                wavs = set(path.rglob("*.wav")) | set(path.rglob("*.WAV"))
+                specs = [InputSpec(path=normalize_path(wav), local_path=normalize_path(wav))
+                         for wav in sorted(wavs)]
+            elif path.is_file():
+                suffix = path.suffix.lower()
+                if suffix == ".wav":
+                    key = normalize_path(path)
+                    specs = [InputSpec(path=key, local_path=key)]
+                elif suffix == ".txt":
+                    specs = []
+                    for entry in read_text_list(path):
+                        if is_url(entry):
+                            specs.append(InputSpec(path=entry, is_remote=True))
+                        else:
+                            key = normalize_path(_resolve_txt_entry(entry, path))
+                            specs.append(InputSpec(path=key, local_path=key))
+                else:
+                    raise ValueError(f"Unsupported input (expected .wav, .txt, directory or URL): {text}")
+            else:
+                raise ValueError(f"Input does not exist: {text}")
+        for spec in specs:
+            if spec.path in found:
+                LOG.warning("Duplicate input %s; keeping the last occurrence", spec.path)
+            found[spec.path] = spec
+    return list(found.values())
+
+
+def file_hash(path: Path | str) -> str:
+    """SHA-256 of file bytes.  Never call this with a URL."""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def wav_properties(path: Path | str) -> tuple[float, int, int]:
+    """Return ``(duration, channels, sample_rate)`` from the WAV header."""
+    with wave.open(str(path), "rb") as wav:
+        rate = wav.getframerate()
+        if rate <= 0:
+            raise ValueError(f"Invalid sample rate in {path}")
+        return wav.getnframes() / rate, wav.getnchannels(), rate
+
+
+def audio_duration(path: Path | str) -> float:
+    """Duration in seconds from the WAV header (stdlib only)."""
+    return wav_properties(path)[0]
+
+
+def is_too_short(path: Path | str, min_duration: float = MIN_DURATION) -> bool:
+    """True when a wav is empty or shorter than ``min_duration`` seconds."""
+    return audio_duration(path) < min_duration
+
+
+def source_hashes(source_dir: Path | str | None = None) -> dict[str, str]:
+    """Hash the pipeline source files, mirroring the old manifest semantics."""
+    directory = Path(source_dir) if source_dir is not None else SOURCE_DIR
+    return {name: file_hash(directory / name) for name in SOURCE_FILES}
+
+
+def build_provenance(
+    whisper_language: str,
+    nemotron_model: str | Path,
+    qwen_model: str | Path,
+    source_dir: Path | str | None = None,
+) -> dict:
+    """Values stored on each row and compared for cache invalidation."""
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "whisper_language": whisper_language,
+        "nemotron_model": str(Path(nemotron_model).resolve()),
+        "qwen_model": str(Path(qwen_model).resolve()),
+        "pipeline_version": PIPELINE_VERSION,
+        "source_sha256": canonical_json(source_hashes(source_dir)),
+    }
+
+
+def empty_steps() -> dict[str, str | None]:
+    return {stage: None for stage in STAGES}
+
+
+def make_row(
+    spec: InputSpec,
+    digest: str | None,
+    steps: dict[str, str | None],
+    success: bool,
+    message: str | None,
+    provenance: dict,
+) -> dict:
+    """Build a parquet row with the exact required and provenance columns."""
+    row = {
+        "path": spec.path,
+        # Local inputs have no downloaded counterpart; the URL is never hashed.
+        "local_path": spec.local_path if spec.is_remote else None,
+        "hash": digest,
+        "success": bool(success),
+        "message": None if success else str(message),
+    }
+    for stage in STAGES:
+        row[stage] = steps.get(stage)
+    for column in PROVENANCE_COLUMNS:
+        row[column] = provenance.get(column)
+    return {column: row.get(column) for column in COLUMNS}
+
+
+def merge_rows(existing, incoming) -> list[dict]:
+    """Upsert ``incoming`` into ``existing`` by ``path``; last row wins.
+
+    Existing row order is preserved and new keys are appended.  An incoming row
+    replacing an existing row is a routine cache hit, so only duplicates within
+    the incoming batch are warned about.
+    """
+    merged: dict[str, dict] = {}
+    for row in existing:
+        key = row.get(ROW_KEY)
+        if key is None:
+            raise ValueError(f"Row is missing the upsert key {ROW_KEY!r}: {row!r}")
+        merged[key] = row
+
+    seen_incoming: set[str] = set()
+    for row in incoming:
+        key = row.get(ROW_KEY)
+        if key is None:
+            raise ValueError(f"Row is missing the upsert key {ROW_KEY!r}: {row!r}")
+        if key in seen_incoming:
+            LOG.warning("Duplicate row for %s; keeping the last one", key)
+        seen_incoming.add(key)
+        merged[key] = row
+    return list(merged.values())
+
+
+def dirty_steps(
+    row: dict | None,
+    digest: str | None,
+    provenance: dict,
+    force: bool = False,
+) -> list[str]:
+    """Stages needing a rerun for ``(path, hash, provenance)``.
+
+    An unchanged path + hash + provenance skips every stage unless ``force``.
+    A changed provenance field invalidates its stage and everything downstream.
+    """
+    if (force or not row or not row.get("success") or row.get("hash") != digest
+            or row.get("schema_version") != provenance.get("schema_version")
+            or row.get("pipeline_version") != provenance.get("pipeline_version")):
+        return list(STAGES)
+
+    dirty: set[str] = set()
+    try:
+        old_sources = json.loads(row.get("source_sha256") or "{}")
+    except (TypeError, ValueError):
+        old_sources = {}
+    new_sources = json.loads(provenance.get("source_sha256") or "{}")
+    for stage in STAGES:
+        if any(row.get(field) != provenance.get(field) for field in STAGE_PROVENANCE[stage]):
+            dirty.add(stage)
+        if any(old_sources.get(name) != new_sources.get(name)
+               for name in STAGE_SOURCES[stage]):
+            dirty.add(stage)
+        if not row.get(stage):  # missing/partial results must be regenerated
+            dirty.add(stage)
+    # Downstream stages consume upstream output; always recompute them together.
+    if "step1" in dirty:
+        dirty.add("step2")
+    if "step2" in dirty:
+        dirty.add("step3")
+    return [stage for stage in STAGES if stage in dirty]
+
+
+def is_stale(
+    row: dict | None,
+    digest: str | None,
+    provenance: dict,
+    force: bool = False,
+) -> bool:
+    """True when an item must be reprocessed (see ``dirty_steps``)."""
+    return bool(dirty_steps(row, digest, provenance, force))

@@ -12,24 +12,59 @@ os.environ["LD_LIBRARY_PATH"] = "/usr/local/cuda-13/lib64:" + os.environ.get(
     "LD_LIBRARY_PATH", ""
 )
 
-import hashlib
-import json
+import logging
 import subprocess
 import sys
+import tempfile
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as dist_version
 from pathlib import Path
 
-import soundfile as sf
 import typer
 
 try:
-    from .common import NEMOTRON_MODEL, QWEN_MODEL
+    from .common import (
+        DOWNLOADS_DIR_NAME,
+        NEMOTRON_MODEL,
+        QWEN_MODEL,
+        InputSpec,
+        build_provenance,
+        canonical_json,
+        dirty_steps,
+        empty_steps,
+        expand_inputs,
+        file_hash,
+        is_too_short,
+        make_row,
+        merge_rows,
+        read_json,
+    )
+    from .remote import download_audio
+    from .store import PARQUET_PATH, read_rows, write_rows
 except ImportError:  # direct execution: python pipeline/main.py
-    from common import NEMOTRON_MODEL, QWEN_MODEL
+    from common import (
+        DOWNLOADS_DIR_NAME,
+        NEMOTRON_MODEL,
+        QWEN_MODEL,
+        InputSpec,
+        build_provenance,
+        canonical_json,
+        dirty_steps,
+        empty_steps,
+        expand_inputs,
+        file_hash,
+        is_too_short,
+        make_row,
+        merge_rows,
+        read_json,
+    )
+    from remote import download_audio
+    from store import PARQUET_PATH, read_rows, write_rows
 
 BASE = Path(__file__).resolve().parent
 REPO_ROOT = BASE.parent
+DOWNLOADS_DIR = Path(DOWNLOADS_DIR_NAME)
+LOG = logging.getLogger("transcript")
 
 try:
     __version__ = dist_version("transcript")
@@ -41,6 +76,19 @@ app = typer.Typer(
     help="Whisper + Nemotron CTC + Qwen transcription pipeline.",
     no_args_is_help=True,
 )
+
+
+def _configure_logging(level: str | None) -> None:
+    if not level:
+        return
+    numeric = getattr(logging, level.upper(), None)
+    if not isinstance(numeric, int):
+        raise typer.BadParameter(f"Invalid log level: {level}", param_hint="--log-level")
+    logging.basicConfig(
+        level=numeric,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        force=True,
+    )
 
 
 def _version_callback(value: bool) -> None:
@@ -58,83 +106,95 @@ def _root(
         is_eager=True,
         help="Show the version and exit.",
     ),
+    log_level: str = typer.Option(
+        "INFO", "--log-level", help="Python logging level (DEBUG, INFO, WARNING, ERROR)."
+    ),
 ) -> None:
-    """Transcribe audio with speaker labels, checkpointing each stage."""
+    """Transcribe audio with speaker labels into ./transcripts.parquet."""
+    _configure_logging(log_level)
 
 
-def _run_worker(script, *arguments, env=None):
+def _run_worker(script, *arguments, env=None) -> None:
+    """Run one stage; ``check=True`` is deliberately inside the item try block."""
     command = [sys.executable, str(BASE / script), *map(str, arguments)]
-    typer.echo("RUN " + " ".join(command))
-    subprocess.run(command, cwd=str(Path.cwd()), env=env, check=True)
+    LOG.info("RUN %s", " ".join(command))
+    result = subprocess.run(
+        command, cwd=str(Path.cwd()), env=env, capture_output=True, text=True, check=True
+    )
+    if result.stdout.strip():
+        LOG.info("%s: %s", script, result.stdout.strip())
+    if result.stderr.strip():
+        LOG.debug("%s stderr: %s", script, result.stderr.strip())
 
 
 def _run_script(name: str, env: dict[str, str] | None = None) -> None:
     script = REPO_ROOT / "scripts" / name
     if not script.is_file():
         raise typer.BadParameter(f"Missing helper script: {script}")
-    completed = subprocess.run(["bash", str(script)], cwd=REPO_ROOT, env=env)
+    completed = subprocess.run(["bash", str(script)], cwd=REPO_ROOT, env=env, check=False)
     if completed.returncode:
         raise typer.Exit(completed.returncode)
 
 
-def file_hash(path):
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for block in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
+def _validate_audio(audio: Path) -> object:
+    """Reject audio the workers cannot consume (per-item error, not a batch abort)."""
+    import soundfile as sf  # lazy: helpers and tests stay GPU/weight free
 
-
-def _validate_audio(audio: Path) -> sf.Info:
     if audio.suffix.lower() != ".wav":
-        raise typer.BadParameter(
+        raise ValueError(
             "Expected a .wav file. Convert first with: "
-            "ffmpeg -i INPUT -ac 1 -ar 16000 output.wav",
-            param_hint="AUDIO",
+            "ffmpeg -i INPUT -ac 1 -ar 16000 output.wav"
         )
     try:
         info = sf.info(str(audio))
     except Exception as exc:
-        raise typer.BadParameter(f"Cannot read audio: {exc}", param_hint="AUDIO") from exc
+        raise ValueError(f"Cannot read audio: {exc}") from exc
     if info.duration <= 0:
-        raise typer.BadParameter("Audio duration must be positive", param_hint="AUDIO")
+        raise ValueError("Audio duration must be positive")
     if info.samplerate != 16000 or info.channels != 1:
-        raise typer.BadParameter(
+        raise ValueError(
             "Expected mono 16 kHz WAV. Convert with: "
-            "ffmpeg -i INPUT -ac 1 -ar 16000 output.wav",
-            param_hint="AUDIO",
+            "ffmpeg -i INPUT -ac 1 -ar 16000 output.wav"
         )
     if info.duration > 3600:
-        raise typer.BadParameter(
+        raise ValueError(
             "Audio exceeds the 3600-second Nemotron decode limit; split it into "
-            "shorter recordings.",
-            param_hint="AUDIO",
+            "shorter recordings."
         )
     return info
 
 
+def _error_message(exc: Exception) -> str:
+    """Include worker stderr in the row's message when available."""
+    message = f"{type(exc).__name__}: {exc}"
+    stderr = getattr(exc, "stderr", None)
+    if stderr:
+        tail = "\n".join(str(stderr).strip().splitlines()[-20:])
+        if tail:
+            message += f"\n{tail}"
+    return message
+
+
+def _restore_cached_steps(old_row: dict | None, dirty: list[str], work: Path) -> dict:
+    """Recreate cached stage JSON files so clean downstream stages can be skipped."""
+    paths = {"step1": work / "whisper.json", "step2": work / "nemotron.json"}
+    restored: dict[str, str | None] = {}
+    for stage, path in paths.items():
+        if stage not in dirty and old_row and old_row.get(stage):
+            path.write_text(old_row[stage], encoding="utf-8")
+            restored[stage] = old_row[stage]
+            LOG.info("SKIP %s for %s (cached in parquet)", stage, old_row["path"])
+    return restored
+
+
 @app.command()
 def run(
-    audio: Path = typer.Argument(
+    inputs: list[str] = typer.Argument(
         ...,
-        exists=True,
-        file_okay=True,
-        dir_okay=False,
-        readable=True,
-        resolve_path=True,
-        help="Mono 16 kHz WAV recording to transcribe.",
-    ),
-    output_dir: Path = typer.Option(
-        Path("results"),
-        "--output-dir",
-        "-o",
-        resolve_path=True,
-        help="Directory for stage checkpoints and final output.",
+        help="One or more .wav files, .txt lists, directories of .wav files, or URLs.",
     ),
     whisper_language: str = typer.Option(
-        "tl",
-        "--whisper-language",
-        "-l",
+        "tl", "--whisper-language", "-l",
         help="Whisper language code (e.g. tl, en), or 'auto'.",
     ),
     nemotron_model: Path = typer.Option(
@@ -149,78 +209,34 @@ def run(
         resolve_path=True,
         help="Directory containing the Qwen model weights.",
     ),
+    min_duration: float = typer.Option(
+        0.5, "--min-duration", min=0.0,
+        help="Skip wav files shorter than this many seconds (inclusive threshold).",
+    ),
     force: bool = typer.Option(
         False, "--force", "-f", help="Rerun all stages, ignoring cached results."
     ),
     gpu: int = typer.Option(
         0, "--gpu", min=0, help="CUDA device index used by all stages."
     ),
+    log_level: str | None = typer.Option(
+        None, "--log-level", help="Override the logging level for this run."
+    ),
 ) -> None:
-    """Run all three ASR stages and write a structured transcript."""
-    info = _validate_audio(audio)
+    """Run all three stages and upsert results into ./transcripts.parquet."""
+    _configure_logging(log_level)
+    try:
+        specs = expand_inputs(inputs)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="INPUTS") from exc
+    if not specs:
+        LOG.warning("No inputs found; nothing to do")
+        return
 
-    out = output_dir.resolve()
-    out.mkdir(parents=True, exist_ok=True)
-    whisper, nemo, final = (
-        out / x for x in ("whisper.json", "nemotron.json", "final.json")
-    )
-    manifest_path = out / "manifest.json"
-    manifest = {
-        "audio_sha256": file_hash(audio),
-        "whisper_language": whisper_language,
-        "nemotron_model": str(nemotron_model.resolve()),
-        "qwen_model": str(qwen_model.resolve()),
-        "pipeline_version": 2,
-        "source_sha256": {
-            name: file_hash(BASE / name)
-            for name in (
-                "common.py",
-                "main.py",
-                "whisper_worker.py",
-                "nemotron_worker.py",
-                "qwen_worker.py",
-            )
-        },
-    }
-    old = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
-    # Invalidate downstream results when dependencies change.
-    whisper_dirty = (
-        force
-        or not whisper.is_file()
-        or any(
-            old.get(k) != manifest[k]
-            for k in ("audio_sha256", "whisper_language", "pipeline_version")
-        )
-        or any(
-            old.get("source_sha256", {}).get(k) != manifest["source_sha256"][k]
-            for k in ("common.py", "main.py", "whisper_worker.py")
-        )
-    )
-    nemo_dirty = (
-        force
-        or not nemo.is_file()
-        or any(
-            old.get(k) != manifest[k]
-            for k in ("audio_sha256", "nemotron_model", "pipeline_version")
-        )
-        or any(
-            old.get("source_sha256", {}).get(k) != manifest["source_sha256"][k]
-            for k in ("common.py", "main.py", "nemotron_worker.py")
-        )
-    )
-    qwen_dirty = (
-        force
-        or not final.is_file()
-        or not final.with_suffix(".txt").is_file()
-        or whisper_dirty
-        or nemo_dirty
-        or any(old.get(k) != manifest[k] for k in ("qwen_model", "pipeline_version"))
-        or any(
-            old.get("source_sha256", {}).get(k) != manifest["source_sha256"][k]
-            for k in ("common.py", "main.py", "qwen_worker.py")
-        )
-    )
-    # Model process state never persists; every stage uses the selected GPU.
+    existing = read_rows()
+    by_path = {row["path"]: row for row in existing}
+    provenance = build_provenance(whisper_language, nemotron_model, qwen_model)
+
     env_base = os.environ.copy()
     env_base["CUDA_VISIBLE_DEVICES"] = str(gpu)
     env_nemo = env_base.copy()
@@ -236,46 +252,84 @@ def run(
     for key in ("VLLM_PLUGINS", "VLLM_USE_V2_MODEL_RUNNER"):
         env_other.pop(key, None)
 
-    if whisper_dirty:
-        _run_worker(
-            "whisper_worker.py",
-            audio,
-            whisper,
-            "--language",
-            whisper_language,
-            env=env_other,
-        )
-    else:
-        typer.echo("SKIP Whisper (cached)")
-    if nemo_dirty:
-        _run_worker(
-            "nemotron_worker.py",
-            audio,
-            nemo,
-            "--model",
-            nemotron_model,
-            "--duration",
-            info.duration,
-            env=env_nemo,
-        )
-    else:
-        typer.echo("SKIP Nemotron (cached)")
-    if qwen_dirty:
-        _run_worker(
-            "qwen_worker.py",
-            whisper,
-            nemo,
-            final,
-            "--model",
-            qwen_model,
-            env=env_other,
-        )
-    else:
-        typer.echo("SKIP Qwen (cached)")
+    rows: list[dict] = []
+    failed = 0
+    for spec in specs:
+        steps = empty_steps()
+        digest = None
+        row_spec = spec
+        try:
+            if spec.is_remote:
+                downloaded = download_audio(spec.path, DOWNLOADS_DIR)
+                row_spec = InputSpec(spec.path, str(downloaded), True)
+                audio = downloaded
+            else:
+                audio = Path(spec.local_path or spec.path)
 
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    typer.echo(f"\nRESULT: {final.with_suffix('.txt')}")
-    typer.echo(f"STRUCTURED: {final}")
+            if not audio.is_file():
+                raise FileNotFoundError(f"Audio file not found: {audio}")
+            digest = file_hash(audio)
+            if is_too_short(audio, min_duration):
+                LOG.info(
+                    "SKIP %s: duration below --min-duration (%.3fs); no parquet row",
+                    spec.path, min_duration,
+                )
+                continue
+            info = _validate_audio(audio)
+
+            old_row = by_path.get(spec.path)
+            dirty = dirty_steps(old_row, digest, provenance, force)
+            if old_row and not dirty:
+                LOG.info("SKIP %s: unchanged path, hash and provenance", spec.path)
+                rows.append(old_row)
+                continue
+            LOG.info("PROCESS %s (stages: %s)", spec.path, ", ".join(dirty))
+
+            outputs = {
+                "step1": "whisper.json",
+                "step2": "nemotron.json",
+                "step3": "final.json",
+            }
+            with tempfile.TemporaryDirectory(prefix="transcript-") as work_dir:
+                work = Path(work_dir)
+                steps.update(_restore_cached_steps(old_row, dirty, work))
+                for stage in ("step1", "step2", "step3"):
+                    if stage not in dirty:
+                        continue
+                    target = work / outputs[stage]
+                    if stage == "step1":
+                        _run_worker(
+                            "whisper_worker.py", audio, target,
+                            "--language", whisper_language, env=env_other,
+                        )
+                    elif stage == "step2":
+                        _run_worker(
+                            "nemotron_worker.py", audio, target,
+                            "--model", nemotron_model, "--duration", info.duration,
+                            env=env_nemo,
+                        )
+                    else:
+                        _run_worker(
+                            "qwen_worker.py", work / "whisper.json", work / "nemotron.json",
+                            target, "--model", qwen_model, env=env_other,
+                        )
+                    if not target.is_file():
+                        raise RuntimeError(f"Stage {stage} produced no output: {target}")
+                    steps[stage] = canonical_json(read_json(target))
+            rows.append(make_row(row_spec, digest, steps, True, None, provenance))
+            LOG.info("OK %s", spec.path)
+        except Exception as exc:  # noqa: BLE001 - isolate this item's failure
+            failed += 1
+            message = _error_message(exc)
+            LOG.error("FAILED %s: %s", spec.path, message)
+            rows.append(make_row(row_spec, digest, steps, False, message, provenance))
+
+    merged = merge_rows(existing, rows)
+    write_rows(merged)
+    LOG.info(
+        "Wrote %d row(s) to %s (%d failed, %d excluded)",
+        len(merged), PARQUET_PATH, failed, len(specs) - len(rows) - failed,
+    )
 
 
 @app.command()

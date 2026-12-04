@@ -5,8 +5,10 @@ __pycache__/
 .venv/
 .env
 
-# Pipeline outputs and logs
+# Pipeline outputs, downloads and logs
 results/
+transcripts.parquet
+downloads/
 *.log
 
 # Local-only sample fixtures (audio and transcripts)

@@ -1,8 +1,8 @@
 # Transcription pipeline
 
 Three-stage speech transcription with speaker labels, using Whisper, Nemotron and
-Qwen. Each stage is run in its own process and checkpointed, so reruns skip work
-whose inputs have not changed.
+Qwen. Each stage runs in its own process and results are cached in **one Parquet
+file** so reruns skip work whose inputs have not changed.
 
 ## Pipeline
 
@@ -15,14 +15,48 @@ whose inputs have not changed.
    speaker/timestamp structure with Whisper text anchored by exact token matches.
    Corrections are conservative: unanchored turns keep the Nemotron wording.
 
-`pipeline/main.py` orchestrates the stages, validates the input audio and tracks a
-SHA-256 manifest plus source hashes in `manifest.json`. Pass `--force` to rerun
-all stages.
+`pipeline/main.py` expands inputs, validates each audio file, tracks provenance for
+cache invalidation, and upserts results into `./transcripts.parquet`. Internal stage
+files live in a temporary directory and are removed on exit; the only default
+output is the parquet file. Pass `--force` to rerun all stages.
+
+## Output: `./transcripts.parquet`
+
+The output path is hardcoded relative to the current working directory — there is
+no output-path flag. No `whisper.json`, `nemotron.json`, `final.json`, `final.txt`
+or `manifest.json` files are produced.
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `path` | string | Upsert key: absolute-resolved local path, or the verbatim remote URL. |
+| `local_path` | string | Downloaded WAV path for remote inputs; `null` for local inputs. |
+| `hash` | string | SHA-256 of the local audio bytes (the download for URLs). The URL is never hashed. |
+| `step1` | string | Whisper result as a canonical JSON string (`null` if not reached). |
+| `step2` | string | Nemotron result (transcript, CTC, turns) as a canonical JSON string. |
+| `step3` | string | Qwen result (final turns and review flags) as a canonical JSON string. |
+| `success` | bool | Whether all three stages completed for this item. |
+| `message` | string | Error message when `success` is false, otherwise `null`. |
+| `schema_version` | int | Parquet/serialized-stage schema version; a change forces a rerun. |
+| `whisper_language` | string | Language option used for Whisper. |
+| `nemotron_model` | string | Resolved Nemotron model path. |
+| `qwen_model` | string | Resolved Qwen model path. |
+| `pipeline_version` | int | Stage-logic version; a change invalidates cached results. |
+| `source_sha256` | string | Canonical JSON map of pipeline source-file hashes (manifest semantics). |
+
+Stage payloads stay JSON strings so the parquet schema stays stable while stage
+schemas evolve. The provenance columns are stored per row: a row is skipped only
+when its path, audio hash, provenance and schema version all match the current run.
+Changing a stage's provenance invalidates that stage and every downstream stage.
+Failures are isolated per item: a bad file produces `success=false` with a useful
+`message` (and any partial step columns) while the rest of the batch continues.
+Writes use a temporary file plus atomic replace, and repeated inputs are deduped
+by `path` with the last row winning.
 
 ## Setup
 
 Requires Python >= 3.13, [uv](https://docs.astral.sh/uv/), an NVIDIA GPU and CUDA 13
-(libraries expected under `/usr/local/cuda-13`).
+(libraries expected under `/usr/local/cuda-13`). `ffmpeg` and `yt-dlp` are needed
+for YouTube inputs.
 
 ```bash
 git submodule update --init --recursive
@@ -42,24 +76,52 @@ pipeline; paths are centralized in `pipeline/common.py` and can be overridden wi
 
 ## Usage
 
+Inputs are one or more positional arguments, each of which may be:
+
+- a `.wav` file;
+- a `.txt` file containing links or paths, one per line (blank lines and `#`
+  comments ignored; relative paths resolve from the CWD, then from the txt file);
+- a directory, recursively globbed for `*.wav`;
+- an HTTP(S) link (e.g. a YouTube video), downloaded before transcription.
+
 ```bash
-uv run transcript run /path/to/audio.wav --output-dir results --whisper-language tl --gpu 0
+uv run transcript run clip.wav
+uv run transcript run a.wav b.wav recordings/ links.txt
+uv run transcript run links.txt --whisper-language tl --gpu 0
+uv run transcript run https://www.youtube.com/watch?v=VIDEO_ID
 ```
 
-Run `uv run transcript --help` (or `... run --help`) for all options.
-
-Input must be mono, 16 kHz WAV, at most 3600 seconds. Convert with:
+Local audio must be mono, 16 kHz WAV, at most 3600 seconds. Convert with:
 
 ```bash
 ffmpeg -i input -ac 1 -ar 16000 output.wav
 ```
 
-Outputs in `--output-dir`:
+Empty and very short recordings are skipped by default (under 0.5 seconds), with
+an INFO log line and no parquet row. Change the threshold with `--min-duration`,
+or force regeneration with `--force`:
 
-- `whisper.json`, `nemotron.json` — intermediate stage outputs
-- `final.json` — structured turns with timestamps, speakers and review flags
-- `final.txt` — rendered transcript
-- `manifest.json` — input and source hashes used for cache invalidation
+```bash
+uv run transcript run recordings/ --min-duration 1.0 --force
+```
+
+### Remote / YouTube inputs
+
+Remote links are downloaded with `yt-dlp` and converted by `ffmpeg` to mono 16 kHz
+WAV. Downloads are cached under `./downloads` using a deterministic filename from
+the video ID (e.g. `downloads/VIDEO_ID.wav`) and reused on later runs. The row's
+`path` is the original URL, `local_path` is the cached WAV, and `hash` is computed
+from that downloaded file.
+
+### Logging
+
+Progress and errors go to Python logging at INFO by default; there are no result
+text/JSON files to read. Adjust verbosity on either the root or `run` command:
+
+```bash
+uv run transcript --log-level DEBUG run audio.wav
+uv run transcript run audio.wav --log-level WARNING
+```
 
 To serve Nemotron separately on port 16767 (with the CTC timestamp middleware):
 
@@ -69,11 +131,14 @@ uv run transcript serve --gpu 0
 
 ## Layout
 
-- `pipeline/main.py` — Typer CLI and stage orchestration
+- `pipeline/main.py` — Typer CLI, per-item orchestration and error isolation
+- `pipeline/common.py` — pure helpers: input expansion, rows, merge, staleness, audio checks
+- `pipeline/store.py` — parquet schema, atomic read/write (`./transcripts.parquet`)
+- `pipeline/remote.py` — yt-dlp/ffmpeg download cache
 - `pipeline/*_worker.py` — individual stages (run as subprocesses)
 - `scripts/` — environment setup and model server
-- `tests/fixtures/` — local-only sample audio and transcript data (gitignored)
+- `tests/` — GPU-free unit and CLI tests (`uv run pytest`)
 
 ## Not implemented
 
-Translation and QA. Output is JSON/TXT, not parquet.
+Translation and QA.

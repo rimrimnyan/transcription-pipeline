@@ -3,7 +3,7 @@ import argparse
 import json
 from pathlib import Path
 
-from common import QWEN_MODEL, read_json, text_render, whisper_windows, word_similarity, write_json
+from common import QWEN_MODEL, read_json, whisper_windows, word_similarity, write_json
 
 SYSTEM_PROMPT = """You reconcile two ASR transcripts of the SAME recording.
 Nemotron turn boundaries, speaker IDs, and timestamps are fixed metadata.
@@ -130,7 +130,6 @@ def main():
         "ctc_diarization": nemo["ctc"].get("diarization"),
         "needs_review_count": sum(t["needs_review"] for t in finished),
     })
-    args.output.with_suffix(".txt").write_text(text_render(finished), encoding="utf-8")
     print(f"Final: {len(finished)} turns -> {args.output}", flush=True)
 
 
