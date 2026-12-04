@@ -28,6 +28,16 @@ dependencies = [
     "torchvision==0.28.0; sys_platform == 'linux'",
     "transformers[torch]",
     "vllm==0.32.0; sys_platform == 'linux'",
+    "flashinfer-cubin==0.7.0.post1; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+    "flashinfer-jit-cache==0.7.0.post1+cu130; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+    "flashinfer-jit-cache-sm80==0.7.0.post1+cu130; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+    "flashinfer-jit-cache-sm89==0.7.0.post1+cu130; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+    "flashinfer-jit-cache-sm90a==0.7.0.post1+cu130; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+    "flashinfer-jit-cache-sm100a==0.7.0.post1+cu130; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+    "flashinfer-jit-cache-sm103a==0.7.0.post1+cu130; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+    "flashinfer-jit-cache-sm120f==0.7.0.post1+cu130; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+    "flashinfer-jit-cache-sm110a==0.7.0.post1+cu130; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm121a==0.7.0.post1+cu130; sys_platform == 'linux' and platform_machine == 'aarch64'",
     "whisperx==3.7.2",
     "yt-dlp>=2025.1.1",
 ]
@@ -46,6 +56,16 @@ torch = [
 torchaudio = { index = "pytorch-cu130", marker = "sys_platform == 'linux'" }
 torchvision = { index = "pytorch-cu130", marker = "sys_platform == 'linux'" }
 torchcodec = { index = "pytorch-cu130", marker = "sys_platform == 'linux'" }
+flashinfer-cubin = { index = "flashinfer" }
+flashinfer-jit-cache = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm80 = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm89 = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm90a = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm100a = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm103a = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm110a = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm120f = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm121a = { index = "flashinfer-cu130" }
 nemo-toolkit = { path = "Speech" }
 transformers = { path = "transformers" }
 
@@ -63,6 +83,16 @@ packages = ["pipeline"]
 [[tool.uv.index]]
 name = "pytorch-cu130"
 url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[[tool.uv.index]]
+name = "flashinfer"
+url = "https://flashinfer.ai/whl"
+explicit = true
+
+[[tool.uv.index]]
+name = "flashinfer-cu130"
+url = "https://flashinfer.ai/whl/cu130"
 explicit = true
 
 # Transitive pins reproduced from the deployed freeze (requirements.txt).
@@ -85,6 +115,12 @@ override-dependencies = [
     # cuda-toolkit 13.0.3.0 wants nvidia-cuda-cccl==13.0.85.*; the freeze (per
     # the torch cu130 chain) settled on 13.2.75.
     "nvidia-cuda-cccl==13.2.75",
+    # flashinfer-jit-cache's aarch64 wheel additionally requires the
+    # sm110a/sm121a providers (Grace-Blackwell-only, aarch64 wheels only),
+    # but declares them unmarked. Gate the transitive edge to aarch64 so
+    # x86_64 resolves/syncs skip these packages.
+    "flashinfer-jit-cache-sm110a==0.7.0.post1+cu130; platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm121a==0.7.0.post1+cu130; platform_machine == 'aarch64'",
     # Same for the nvvm extra: freeze has 13.2.78, toolkit wants 13.0.88.*.
     "nvidia-nvvm==13.2.78",
 ]
@@ -162,14 +198,6 @@ constraint-dependencies = [
     "fastsafetensors==0.5.0",
     "filelock==4.3.2",
     "filetype==1.2.0",
-    "flashinfer-cubin==0.7.0.post1",
-    "flashinfer-jit-cache==0.7.0.post1+cu130",
-    "flashinfer-jit-cache-sm100a==0.7.0.post1+cu130",
-    "flashinfer-jit-cache-sm103a==0.7.0.post1+cu130",
-    "flashinfer-jit-cache-sm120f==0.7.0.post1+cu130",
-    "flashinfer-jit-cache-sm80==0.7.0.post1+cu130",
-    "flashinfer-jit-cache-sm89==0.7.0.post1+cu130",
-    "flashinfer-jit-cache-sm90a==0.7.0.post1+cu130",
     "flashinfer-python==0.7.0.post1",
     "flatbuffers==25.12.19",
     "fonttools==4.69.1",
