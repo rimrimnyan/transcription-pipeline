@@ -1,4 +1,12 @@
-"""Typer CLI and orchestration for the Whisper + Nemotron + Qwen pipeline."""
+"""Typer CLI and orchestration for the Whisper + Nemotron + Qwen pipeline.
+
+Execution model: collect all inputs first (expand, download, hash, validate;
+no model is loaded), then process the collected items stage by stage in
+batches. Each stage runs as one subprocess per batch -- the model is loaded
+once, every item needing that stage is processed, then the subprocess exits
+and unloads before the next stage starts. Order per batch is always
+``all items step1 -> all items step2 -> all items step3``.
+"""
 
 from __future__ import annotations
 
@@ -12,10 +20,12 @@ os.environ["LD_LIBRARY_PATH"] = "/usr/local/cuda-13/lib64:" + os.environ.get(
     "LD_LIBRARY_PATH", ""
 )
 
+import json
 import logging
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as dist_version
 from pathlib import Path
@@ -27,6 +37,7 @@ try:
         DOWNLOADS_DIR_NAME,
         NEMOTRON_MODEL,
         QWEN_MODEL,
+        STAGES,
         InputSpec,
         build_provenance,
         canonical_json,
@@ -46,6 +57,7 @@ except ImportError:  # direct execution: python pipeline/main.py
         DOWNLOADS_DIR_NAME,
         NEMOTRON_MODEL,
         QWEN_MODEL,
+        STAGES,
         InputSpec,
         build_provenance,
         canonical_json,
@@ -114,17 +126,43 @@ def _root(
     _configure_logging(log_level)
 
 
-def _run_worker(script, *arguments, env=None) -> None:
-    """Run one stage; ``check=True`` is deliberately inside the item try block."""
-    command = [sys.executable, str(BASE / script), *map(str, arguments)]
-    LOG.info("RUN %s", " ".join(command))
-    result = subprocess.run(
-        command, cwd=str(Path.cwd()), env=env, capture_output=True, text=True, check=True
-    )
-    if result.stdout.strip():
-        LOG.info("%s: %s", script, result.stdout.strip())
-    if result.stderr.strip():
-        LOG.debug("%s stderr: %s", script, result.stderr.strip())
+def _run_batch_stage(stage: str, manifest_items: list[dict], env=None,
+                     language: str = "tl", model=None) -> dict[str, tuple[bool, str | None]]:
+    """Run one stage for a batch of items; one model load per call.
+
+    ``manifest_items`` entries carry ``key`` plus stage I/O paths:
+    step1 needs ``audio``/``output``; step2 adds ``duration``; step3 needs
+    ``whisper``/``nemotron``/``output``.  Returns ``{key: (ok, message)}``.
+    Per-item failures are recorded in the results file (exit 0); a non-zero
+    exit (e.g. model-load failure) raises and the caller fails the manifest.
+    """
+    with tempfile.TemporaryDirectory(prefix=f"transcript-{stage}-") as tmp:
+        tmp_path = Path(tmp)
+        manifest_path = tmp_path / "manifest.json"
+        results_path = tmp_path / "results.json"
+        manifest_path.write_text(json.dumps(manifest_items, ensure_ascii=False, indent=2),
+                                 encoding="utf-8")
+        command = [sys.executable, str(BASE / "batch_worker.py"),
+                   "--stage", stage,
+                   "--manifest", str(manifest_path),
+                   "--results", str(results_path)]
+        if stage == "step1":
+            command += ["--language", language]
+        else:
+            command += ["--model", str(model)]
+        LOG.info("RUN %s (batch of %d: %s)", " ".join(command), len(manifest_items), stage)
+        result = subprocess.run(
+            command, cwd=str(Path.cwd()), env=env,
+            capture_output=True, text=True, check=True,
+        )
+        if result.stdout.strip():
+            LOG.info("%s batch: %s", stage, result.stdout.strip())
+        if result.stderr.strip():
+            LOG.debug("%s batch stderr: %s", stage, result.stderr.strip())
+        if not results_path.is_file():
+            raise RuntimeError(f"Batch {stage} produced no results file: {results_path}")
+        outcomes = json.loads(results_path.read_text(encoding="utf-8"))
+        return {entry["key"]: (bool(entry["ok"]), entry.get("message")) for entry in outcomes}
 
 
 def _run_script(name: str, env: dict[str, str] | None = None) -> None:
@@ -171,16 +209,24 @@ def _error_message(exc: Exception) -> str:
     return message
 
 
-def _restore_cached_steps(old_row: dict | None, dirty: list[str], work: Path) -> dict:
-    """Recreate cached stage JSON files so clean downstream stages can be skipped."""
-    paths = {"step1": work / "whisper.json", "step2": work / "nemotron.json"}
-    restored: dict[str, str | None] = {}
-    for stage, path in paths.items():
-        if stage not in dirty and old_row and old_row.get(stage):
-            path.write_text(old_row[stage], encoding="utf-8")
-            restored[stage] = old_row[stage]
-            LOG.info("SKIP %s for %s (cached in parquet)", stage, old_row["path"])
-    return restored
+@dataclass
+class _Item:
+    """One collected item that still needs processing."""
+
+    spec: InputSpec
+    audio: Path
+    digest: str
+    duration: float
+    dirty: list[str]
+    steps: dict[str, str | None] = field(default_factory=empty_steps)
+    failed: bool = False
+    message: str | None = None
+
+
+def _chunk(items: list, batch_size: int) -> list[list]:
+    if batch_size and batch_size > 0:
+        return [items[i:i + batch_size] for i in range(0, len(items), batch_size)]
+    return [items] if items else []
 
 
 @app.command()
@@ -215,6 +261,11 @@ def run(
     gpu: int = typer.Option(
         0, "--gpu", min=0, help="CUDA device index used by all stages."
     ),
+    batch_size: int = typer.Option(
+        0, "--batch-size", min=0,
+        help="Items per batch (stages run as all-step1, all-step2, all-step3 per "
+        "batch). 0 means all collected items in one batch.",
+    ),
     log_level: str | None = typer.Option(
         None, "--log-level", help="Override the logging level for this run."
     ),
@@ -248,8 +299,11 @@ def run(
     for key in ("VLLM_PLUGINS", "VLLM_USE_V2_MODEL_RUNNER"):
         env_other.pop(key, None)
 
-    rows: list[dict] = []
-    failed = 0
+    # ---- Phase 1: collection (no model is loaded here) ---------------------
+    early_rows: list[dict] = []  # validation/download failures -> success=False
+    cached_rows: list[dict] = []  # unchanged path+hash+provenance -> reused as-is
+    work_items: list[_Item] = []
+    skipped = 0
     for spec in specs:
         steps = empty_steps()
         digest = None
@@ -270,61 +324,158 @@ def run(
                     "SKIP %s: duration below --min-duration (%.3fs); no parquet row",
                     spec.path, min_duration,
                 )
+                skipped += 1
                 continue
             info = _validate_audio(audio)
-
-            old_row = by_path.get(spec.path)
-            dirty = dirty_steps(old_row, digest, provenance, force)
-            if old_row and not dirty:
-                LOG.info("SKIP %s: unchanged path, hash and provenance", spec.path)
-                rows.append(old_row)
-                continue
-            LOG.info("PROCESS %s (stages: %s)", spec.path, ", ".join(dirty))
-
-            outputs = {
-                "step1": "whisper.json",
-                "step2": "nemotron.json",
-                "step3": "final.json",
-            }
-            with tempfile.TemporaryDirectory(prefix="transcript-") as work_dir:
-                work = Path(work_dir)
-                steps.update(_restore_cached_steps(old_row, dirty, work))
-                for stage in ("step1", "step2", "step3"):
-                    if stage not in dirty:
-                        continue
-                    target = work / outputs[stage]
-                    if stage == "step1":
-                        _run_worker(
-                            "whisper_worker.py", audio, target,
-                            "--language", whisper_language, env=env_other,
-                        )
-                    elif stage == "step2":
-                        _run_worker(
-                            "nemotron_worker.py", audio, target,
-                            "--model", nemotron_model, "--duration", info.duration,
-                            env=env_nemo,
-                        )
-                    else:
-                        _run_worker(
-                            "qwen_worker.py", work / "whisper.json", work / "nemotron.json",
-                            target, "--model", qwen_model, env=env_other,
-                        )
-                    if not target.is_file():
-                        raise RuntimeError(f"Stage {stage} produced no output: {target}")
-                    steps[stage] = canonical_json(read_json(target))
-            rows.append(make_row(row_spec, digest, steps, True, None, provenance))
-            LOG.info("OK %s", spec.path)
         except Exception as exc:  # noqa: BLE001 - isolate this item's failure
-            failed += 1
             message = _error_message(exc)
             LOG.error("FAILED %s: %s", spec.path, message)
-            rows.append(make_row(row_spec, digest, steps, False, message, provenance))
+            early_rows.append(make_row(row_spec, digest, steps, False, message, provenance))
+            continue
 
-    merged = merge_rows(existing, rows)
+        old_row = by_path.get(spec.path)
+        dirty = dirty_steps(old_row, digest, provenance, force)
+        if old_row and not dirty:
+            LOG.info("SKIP %s: unchanged path, hash and provenance", spec.path)
+            cached_rows.append(old_row)
+            continue
+        LOG.info("COLLECTED %s (stages: %s)", spec.path, ", ".join(dirty))
+        # Seed clean stages from the cache; batch dirs materialize them to files.
+        if old_row:
+            for stage in STAGES:
+                if stage not in dirty and old_row.get(stage):
+                    steps[stage] = old_row[stage]
+        work_items.append(_Item(spec=row_spec, audio=Path(audio), digest=digest,
+                                duration=float(info.duration), dirty=dirty, steps=steps))
+
+    # Rows for work items, keyed by path; updated after every stage so a crash
+    # keeps partial step payloads (atomic parquet writes throughout).
+    pending_rows: dict[str, dict] = {}
+
+    def _persist() -> None:
+        merged = merge_rows(existing, cached_rows + early_rows + list(pending_rows.values()))
+        write_rows(merged)
+
+    chunks = _chunk(work_items, batch_size)
+    if chunks:
+        LOG.info("PROCESS %d item(s) in %d batch(es) (batch-size %d)",
+                 len(work_items), len(chunks), batch_size)
+    for batch_index, chunk in enumerate(chunks):
+        LOG.info("BATCH %d/%d: %d item(s)", batch_index + 1, len(chunks), len(chunk))
+        with tempfile.TemporaryDirectory(prefix="transcript-batch-") as batch_dir:
+            work = Path(batch_dir)
+            # Per-item files shared across the three stage subprocesses.
+            paths: dict[str, dict[str, Path]] = {}
+            for idx, item in enumerate(chunk):
+                item_dir = work / f"item-{idx}"
+                item_dir.mkdir(parents=True, exist_ok=True)
+                item_paths = {
+                    "step1": item_dir / "whisper.json",
+                    "step2": item_dir / "nemotron.json",
+                    "step3": item_dir / "final.json",
+                }
+                paths[item.spec.path] = item_paths
+                # Materialize cached step payloads so clean stages and the
+                # step3 join have their inputs on disk.
+                if item.steps.get("step1"):
+                    item_paths["step1"].write_text(item.steps["step1"], encoding="utf-8")
+                if item.steps.get("step2"):
+                    item_paths["step2"].write_text(item.steps["step2"], encoding="utf-8")
+                # Interim row: not complete until all dirty stages have run.
+                pending_rows[item.spec.path] = make_row(
+                    item.spec, item.digest, dict(item.steps), False,
+                    "interrupted: batch did not complete (rerun to resume)", provenance,
+                )
+            _persist()
+
+            for stage in STAGES:
+                needing = [it for it in chunk if not it.failed and stage in it.dirty]
+                if not needing:
+                    continue
+                manifest: list[dict] = []
+                for it in needing:
+                    p = paths[it.spec.path]
+                    if stage == "step1":
+                        manifest.append({"key": it.spec.path, "audio": str(it.audio),
+                                         "output": str(p["step1"])})
+                    elif stage == "step2":
+                        manifest.append({"key": it.spec.path, "audio": str(it.audio),
+                                         "output": str(p["step2"]),
+                                         "duration": it.duration})
+                    else:
+                        manifest.append({"key": it.spec.path,
+                                         "whisper": str(p["step1"]),
+                                         "nemotron": str(p["step2"]),
+                                         "output": str(p["step3"])})
+                env = env_nemo if stage == "step2" else env_other
+                model = (nemotron_model if stage == "step2"
+                         else qwen_model if stage == "step3" else None)
+                try:
+                    outcomes = _run_batch_stage(
+                        stage, manifest, env=env,
+                        language=whisper_language, model=model,
+                    )
+                except Exception as exc:  # noqa: BLE001 - whole-batch failure
+                    message = _error_message(exc)
+                    LOG.error("BATCH %s failed for %d item(s): %s",
+                              stage, len(needing), message)
+                    for it in needing:
+                        it.failed = True
+                        it.message = f"{it.spec.path} [{stage} batch]: {message}"
+                        LOG.error("FAILED %s: %s", it.spec.path, it.message)
+                        pending_rows[it.spec.path] = make_row(
+                            it.spec, it.digest, dict(it.steps), False, it.message, provenance)
+                    _persist()
+                    continue
+                for it in needing:
+                    outcome = outcomes.get(it.spec.path)
+                    if outcome is None:
+                        it.failed = True
+                        it.message = f"{it.spec.path} [{stage}]: missing batch result"
+                        LOG.error("FAILED %s: %s", it.spec.path, it.message)
+                        continue
+                    ok, message = outcome
+                    if not ok:
+                        it.failed = True
+                        it.message = f"{it.spec.path} [{stage}]: {message}"
+                        LOG.error("FAILED %s: %s", it.spec.path, it.message)
+                        continue
+                    target = paths[it.spec.path][stage]
+                    try:
+                        if not target.is_file():
+                            raise RuntimeError(f"Stage {stage} produced no output: {target}")
+                        it.steps[stage] = canonical_json(read_json(target))
+                        LOG.info("OK %s [%s]", it.spec.path, stage)
+                    except Exception as exc:  # noqa: BLE001 - per-item failure
+                        it.failed = True
+                        it.message = f"{it.spec.path} [{stage}]: {_error_message(exc)}"
+                        LOG.error("FAILED %s: %s", it.spec.path, it.message)
+                # Refresh interim/final rows for this batch, then persist.
+                for it in chunk:
+                    if it.failed:
+                        pending_rows[it.spec.path] = make_row(
+                            it.spec, it.digest, dict(it.steps), False, it.message, provenance)
+                    else:
+                        remaining = [s for s in it.dirty
+                                     if STAGES.index(s) > STAGES.index(stage)]
+                        if remaining:
+                            pending_rows[it.spec.path] = make_row(
+                                it.spec, it.digest, dict(it.steps), False,
+                                "interrupted: batch did not complete (rerun to resume)",
+                                provenance)
+                        else:
+                            pending_rows[it.spec.path] = make_row(
+                                it.spec, it.digest, dict(it.steps), True, None, provenance)
+                            LOG.info("OK %s", it.spec.path)
+                _persist()
+
+    final_work_rows = list(pending_rows.values())
+    merged = merge_rows(existing, cached_rows + early_rows + final_work_rows)
     write_rows(merged)
+    failed = sum(1 for r in (early_rows + final_work_rows) if not r.get("success"))
     LOG.info(
         "Wrote %d row(s) to %s (%d failed, %d excluded)",
-        len(merged), PARQUET_PATH, failed, len(specs) - len(rows) - failed,
+        len(merged), PARQUET_PATH, failed, skipped,
     )
 
 

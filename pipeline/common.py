@@ -36,6 +36,7 @@ SOURCE_FILES = (
     "main.py",
     "store.py",
     "remote.py",
+    "batch_worker.py",
     "whisper_worker.py",
     "nemotron_worker.py",
     "qwen_worker.py",
@@ -66,10 +67,11 @@ STAGE_PROVENANCE = {
 }
 STAGE_SOURCES = {
     # store.py affects every serialized result; remote.py affects the audio
-    # bytes a stage sees for downloaded inputs.
-    "step1": ("common.py", "main.py", "store.py", "remote.py", "whisper_worker.py"),
-    "step2": ("common.py", "main.py", "store.py", "remote.py", "nemotron_worker.py"),
-    "step3": ("common.py", "main.py", "store.py", "remote.py", "qwen_worker.py"),
+    # bytes a stage sees for downloaded inputs; batch_worker.py drives every
+    # stage subprocess.
+    "step1": ("common.py", "main.py", "store.py", "remote.py", "batch_worker.py", "whisper_worker.py"),
+    "step2": ("common.py", "main.py", "store.py", "remote.py", "batch_worker.py", "nemotron_worker.py"),
+    "step3": ("common.py", "main.py", "store.py", "remote.py", "batch_worker.py", "qwen_worker.py"),
 }
 
 

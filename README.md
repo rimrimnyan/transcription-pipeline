@@ -1,8 +1,8 @@
 # Transcription pipeline
 
 Three-stage speech transcription with speaker labels, using Whisper, Nemotron and
-Qwen. Each stage runs in its own process and results are cached in **one Parquet
-file** so reruns skip work whose inputs have not changed.
+Qwen. Each model is loaded **once per stage per batch** and results are cached
+in **one Parquet file** so reruns skip work whose inputs have not changed.
 
 ## Pipeline
 
@@ -15,10 +15,27 @@ file** so reruns skip work whose inputs have not changed.
    speaker/timestamp structure with Whisper text anchored by exact token matches.
    Corrections are conservative: unanchored turns keep the Nemotron wording.
 
-`pipeline/main.py` expands inputs, validates each audio file, tracks provenance for
-cache invalidation, and upserts results into `./transcripts.parquet`. Internal stage
-files live in a temporary directory and are removed on exit; the only default
-output is the parquet file. Pass `--force` to rerun all stages.
+`pipeline/main.py` runs in two phases. First it **collects** every item (expand
+inputs, download remote audio, dedupe, hash, skip too-short files with an INFO
+log and no row, verify each candidate with audio validation; no model is loaded
+here). Validation failures become `success=false` rows and are excluded from
+processing. Then it processes the collected items **stage by stage, in batches**:
+
+- load the step1 model once, run it over the batch, exit/unload;
+- load the step2 model once, run it over the batch, exit/unload;
+- load the step3 model once, run it over the batch, exit/unload;
+- repeat for the next batch when `--batch-size` chunks the items.
+
+So per batch the order is always `all items step1 -> all items step2 -> all
+items step3`, never file-by-file. Only one GPU model is resident at a time and
+each stage subprocess exits before the next starts (`transcript serve` is not
+used here). A per-item failure records `success=false` with a message and skips
+that item's downstream stages while the rest of the batch continues. Only dirty
+stages run per item (cached step JSON is restored for clean stages); the parquet
+file is rewritten atomically after collection and after every stage/batch so
+progress survives a crash. Internal stage files live in a temporary directory
+and are removed on exit; the only default output is the parquet file. Pass
+`--force` to rerun all stages.
 
 ## Output: `./transcripts.parquet`
 
@@ -102,6 +119,16 @@ or force regeneration with `--force`:
 uv run transcript run recordings/ --min-duration 1.0 --force
 ```
 
+Items are processed in batches. `--batch-size 0` (the default) puts all
+collected items in one batch, so each model loads exactly once per `run`.
+Use a positive value to cap the batch size (e.g. `--batch-size 8`); batching is
+real and configurable, and stage ordering (`step1 -> step2 -> step3`) plus the
+one-model-at-a-time guarantee hold within every batch:
+
+```bash
+uv run transcript run recordings/ --batch-size 8
+```
+
 ### Remote / YouTube inputs
 
 Remote links are downloaded with `yt-dlp` and converted by `ffmpeg` to mono 16 kHz
@@ -128,11 +155,12 @@ uv run transcript serve --gpu 0
 
 ## Layout
 
-- `pipeline/main.py` — Typer CLI, per-item orchestration and error isolation
+- `pipeline/main.py` — Typer CLI, collect-then-batch orchestration and error isolation
 - `pipeline/common.py` — pure helpers: input expansion, rows, merge, staleness, audio checks
 - `pipeline/store.py` — parquet schema, atomic read/write (`./transcripts.parquet`)
 - `pipeline/remote.py` — yt-dlp/ffmpeg download cache
-- `pipeline/*_worker.py` — individual stages (run as subprocesses)
+- `pipeline/batch_worker.py` — batch entry point: loads one model once, loops a manifest, records per-item errors
+- `pipeline/*_worker.py` — individual stages (importable `load_model`/`transcribe`/`reconcile` plus thin single-file CLI)
 - `scripts/` — environment setup and model server
 - `tests/` — GPU-free unit and CLI tests (`uv run pytest`)
 
