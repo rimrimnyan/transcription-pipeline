@@ -347,12 +347,30 @@ def file_hash(path: Path | str) -> str:
 
 
 def wav_properties(path: Path | str) -> tuple[float, int, int]:
-    """Return ``(duration, channels, sample_rate)`` from the WAV header."""
-    with wave.open(str(path), "rb") as wav:
-        rate = wav.getframerate()
-        if rate <= 0:
+    """Return ``(duration, channels, sample_rate)`` from the WAV header.
+
+    PCM WAVs are read with the stdlib ``wave`` module. When ``wave`` cannot
+    parse the header, fall back to ``soundfile`` so a WAV the workers can
+    decode does not fail earlier with a raw ``wave`` error.
+    """
+    try:
+        with wave.open(str(path), "rb") as wav:
+            rate = wav.getframerate()
+            if rate <= 0:
+                raise ValueError(f"Invalid sample rate in {path}")
+            return wav.getnframes() / rate, wav.getnchannels(), rate
+    except Exception as wave_exc:
+        try:
+            import soundfile as sf  # lazy: keep imports light for tests
+        except ImportError:
+            raise wave_exc
+        try:
+            info = sf.info(str(path))
+        except Exception:
+            raise wave_exc from None
+        if info.samplerate <= 0:
             raise ValueError(f"Invalid sample rate in {path}")
-        return wav.getnframes() / rate, wav.getnchannels(), rate
+        return info.duration, info.channels, info.samplerate
 
 
 def audio_duration(path: Path | str) -> float:

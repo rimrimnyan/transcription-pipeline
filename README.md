@@ -91,11 +91,8 @@ uv run transcript run links.txt --whisper-language tl --gpu 0
 uv run transcript run https://www.youtube.com/watch?v=VIDEO_ID
 ```
 
-Local audio must be mono, 16 kHz WAV, at most 3600 seconds. Convert with:
-
-```bash
-ffmpeg -i input -ac 1 -ar 16000 output.wav
-```
+Local audio must be WAV, at most 3600 seconds. Any sample rate or channel count
+is accepted; the workers decode and resample internally.
 
 Empty and very short recordings are skipped by default (under 0.5 seconds), with
 an INFO log line and no parquet row. Change the threshold with `--min-duration`,

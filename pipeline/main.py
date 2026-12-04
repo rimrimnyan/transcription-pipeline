@@ -137,25 +137,21 @@ def _run_script(name: str, env: dict[str, str] | None = None) -> None:
 
 
 def _validate_audio(audio: Path) -> object:
-    """Reject audio the workers cannot consume (per-item error, not a batch abort)."""
+    """Validate local audio; workers decode and resample internally.
+
+    Per-item error, not a batch abort. Any sample rate / channel count is
+    accepted here because the workers convert internally.
+    """
     import soundfile as sf  # lazy: helpers and tests stay GPU/weight free
 
     if audio.suffix.lower() != ".wav":
-        raise ValueError(
-            "Expected a .wav file. Convert first with: "
-            "ffmpeg -i INPUT -ac 1 -ar 16000 output.wav"
-        )
+        raise ValueError("Expected a .wav file.")
     try:
         info = sf.info(str(audio))
     except Exception as exc:
         raise ValueError(f"Cannot read audio: {exc}") from exc
     if info.duration <= 0:
         raise ValueError("Audio duration must be positive")
-    if info.samplerate != 16000 or info.channels != 1:
-        raise ValueError(
-            "Expected mono 16 kHz WAV. Convert with: "
-            "ffmpeg -i INPUT -ac 1 -ar 16000 output.wav"
-        )
     if info.duration > 3600:
         raise ValueError(
             "Audio exceeds the 3600-second Nemotron decode limit; split it into "
