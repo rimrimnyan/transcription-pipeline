@@ -119,7 +119,7 @@ or force regeneration with `--force`:
 uv run transcript run recordings/ --min-duration 1.0 --force
 ```
 
-Items are processed in batches. `--batch-size 0` (the default) puts all
+Items are processed in batches of 32 by default. `--batch-size 0` puts all
 collected items in one batch, so each model loads exactly once per `run`.
 Use a positive value to cap the batch size (e.g. `--batch-size 8`); batching is
 real and configurable, and stage ordering (`step1 -> step2 -> step3`) plus the

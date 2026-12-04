@@ -262,9 +262,9 @@ def run(
         0, "--gpu", min=0, help="CUDA device index used by all stages."
     ),
     batch_size: int = typer.Option(
-        0, "--batch-size", min=0,
+        32, "--batch-size", min=0,
         help="Items per batch (stages run as all-step1, all-step2, all-step3 per "
-        "batch). 0 means all collected items in one batch.",
+        "batch). Defaults to 32; 0 means all collected items in one batch.",
     ),
     log_level: str | None = typer.Option(
         None, "--log-level", help="Override the logging level for this run."

@@ -59,7 +59,7 @@ def test_run_multiple_inputs_writes_only_parquet(cli_env):
     assert by_path[str(env.long_wav.resolve())]["local_path"] is None
     assert all(r["success"] and r["message"] is None for r in rows)
     assert all(set(json.loads(r[s])) == {"stage"} for r in rows for s in ("step1", "step2", "step3"))
-    # One model load per stage for the whole batch (default batch-size 0).
+    # One model load per stage for the whole batch (default batch-size 32 fits both).
     assert [stage for stage, _ in env.calls] == ["step1", "step2", "step3"]
     assert all(len(keys) == 2 for _, keys in env.calls)
 
@@ -140,6 +140,30 @@ def test_batch_size_chunks_items_into_separate_model_loads(cli_env):
     rows = {r["path"]: r for r in store.read_rows()}
     assert len(rows) == 2
     assert all(r["success"] for r in rows.values())
+
+
+def test_default_batch_size_chunks_at_32(cli_env, wav_file):
+    env = cli_env
+    wavs = [wav_file(f"many/{i:03d}.wav", 1.0) for i in range(33)]
+
+    result = env.runner.invoke(main.app, ["run"] + [str(w) for w in wavs])
+    assert result.exit_code == 0, result.output
+    # Default batch-size 32: 33 items -> 2 batches x 3 stages = 6 model loads.
+    assert len(env.calls) == 6
+    assert [s for s, _ in env.calls] == ["step1", "step2", "step3"] * 2
+    assert [len(keys) for _, keys in env.calls] == [32, 32, 32, 1, 1, 1]
+    rows = {r["path"]: r for r in store.read_rows()}
+    assert len(rows) == 33
+    assert all(r["success"] for r in rows.values())
+
+    # Explicit --batch-size 0 still means all items in one batch.
+    env.calls.clear()
+    result = env.runner.invoke(
+        main.app, ["run"] + [str(w) for w in wavs] + ["--batch-size", "0", "--force"]
+    )
+    assert result.exit_code == 0, result.output
+    assert [s for s, _ in env.calls] == ["step1", "step2", "step3"]
+    assert all(len(keys) == 33 for _, keys in env.calls)
 
 
 def test_parquet_is_written_after_each_stage(cli_env, monkeypatch):
