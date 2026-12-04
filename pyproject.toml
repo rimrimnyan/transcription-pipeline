@@ -1,7 +1,11 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "transcript"
 version = "0.1.0"
-description = "Add your description here"
+description = "Whisper + Nemotron + Qwen transcription pipeline"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
@@ -12,6 +16,7 @@ dependencies = [
     "numpy>=2.2.6",
     "pyannote-audio>=3.4.0",
     "soundfile>=0.14.0",
+    "typer>=0.27.3",
     "torch>=2.14.1",
     "transformers[torch]",
     "whisperx>=3.7.2",
@@ -23,6 +28,12 @@ torchaudio = { index = "pytorch-cu130", marker = "sys_platform == 'linux'" }
 torchvision = { index = "pytorch-cu130", marker = "sys_platform == 'linux'" }
 torchcodec = { index = "pytorch-cu130", marker = "sys_platform == 'linux'" }
 transformers = { git = "https://github.com/huggingface/transformers" }
+
+[project.scripts]
+transcript = "pipeline.main:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["pipeline"]
 
 [[tool.uv.index]]
 name = "pytorch-cu130"

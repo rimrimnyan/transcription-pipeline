@@ -27,9 +27,12 @@ Requires Python >= 3.13, [uv](https://docs.astral.sh/uv/), an NVIDIA GPU and CUD
 ```bash
 git submodule update --init --recursive
 uv sync
-# inside the project environment:
-bash scripts/reinstall_env.sh
+uv run transcript install
 ```
+
+`uv sync` installs the project in editable mode, which makes the `transcript`
+command (and its `run`, `serve`, `install` subcommands) available via `uv run`.
+The helper scripts under `scripts/` can also be called directly.
 
 The `transformers` and `Speech` submodules are local source checkouts used during
 installation. The two model submodules under `models/` must contain the actual
@@ -40,8 +43,10 @@ pipeline; paths are centralized in `pipeline/common.py` and can be overridden wi
 ## Usage
 
 ```bash
-python pipeline/main.py /path/to/audio.wav --output-dir results --whisper-language tl
+uv run transcript run /path/to/audio.wav --output-dir results --whisper-language tl --gpu 0
 ```
+
+Run `uv run transcript --help` (or `... run --help`) for all options.
 
 Input must be mono, 16 kHz WAV, at most 3600 seconds. Convert with:
 
@@ -59,12 +64,13 @@ Outputs in `--output-dir`:
 To serve Nemotron separately on port 16767 (with the CTC timestamp middleware):
 
 ```bash
-bash scripts/start_nemotron_server.sh
+uv run transcript serve --gpu 0
 ```
 
 ## Layout
 
-- `pipeline/` — pipeline code
+- `pipeline/main.py` — Typer CLI and stage orchestration
+- `pipeline/*_worker.py` — individual stages (run as subprocesses)
 - `scripts/` — environment setup and model server
 - `tests/fixtures/` — local-only sample audio and transcript data (gitignored)
 
