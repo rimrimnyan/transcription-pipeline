@@ -106,6 +106,22 @@ def test_one_failing_item_does_not_abort_the_batch(cli_env, monkeypatch):
     assert rows["https://youtu.be/abc123XYZ09"]["success"] is True
 
 
+def test_run_txt_listing_with_directory_expands(cli_env, wav_file):
+    env = cli_env
+    first = wav_file("clips/a.wav", 1.0)
+    second = wav_file("clips/nested/b.wav", 1.0)
+    listing = env.cwd / "dirlist.txt"
+    listing.write_text(f"{env.cwd / 'clips'}\n", encoding="utf-8")
+
+    result = env.runner.invoke(main.app, ["run", str(listing)])
+    assert result.exit_code == 0, result.output
+
+    rows = {r["path"]: r for r in store.read_rows()}
+    assert set(rows) == {str(first.resolve()), str(second.resolve())}
+    assert all(r["success"] for r in rows.values())
+    assert len(env.calls) == 6  # three stages for each of two wavs
+
+
 def test_min_duration_option_can_include_short_wav(cli_env):
     env = cli_env
     result = env.runner.invoke(main.app, [

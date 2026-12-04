@@ -67,6 +67,56 @@ def test_txt_relative_paths_are_resolved_next_to_the_list(tmp_path, wav_file):
     assert expand_inputs([str(listing)])[0].path == str(audio.resolve())
 
 
+def test_txt_absolute_directory_expands_recursively(tmp_path, wav_file):
+    wav_file("clips/a.wav")
+    wav_file("clips/nested/b.wav")
+    upper = tmp_path / "clips" / "nested" / "C.WAV"
+    upper.touch()
+    (tmp_path / "clips" / "ignored.mp3").touch()
+    listing = tmp_path / "list.txt"
+    listing.write_text(f"{tmp_path / 'clips'}\n", encoding="utf-8")
+
+    specs = expand_inputs([str(listing)])
+
+    assert [s.path for s in specs] == [
+        str((tmp_path / "clips" / "a.wav").resolve()),
+        str((tmp_path / "clips" / "nested" / "C.WAV").resolve()),
+        str((tmp_path / "clips" / "nested" / "b.wav").resolve()),
+    ]
+    assert all(s.local_path == s.path and not s.is_remote for s in specs)
+
+
+def test_txt_relative_directory_prefers_cwd_then_list_dir(tmp_path, monkeypatch, wav_file):
+    # CWD-first: entry matches a directory relative to CWD, not to the list.
+    monkeypatch.chdir(tmp_path)
+    wav_file("clips/a.wav")
+    wav_file("clips/deep/b.wav")
+    other = tmp_path / "other"
+    other.mkdir()
+    listing = other / "list.txt"
+    listing.write_text("clips\n", encoding="utf-8")
+
+    specs = expand_inputs([str(listing)])
+    assert [s.path for s in specs] == [
+        str((tmp_path / "clips" / "a.wav").resolve()),
+        str((tmp_path / "clips" / "deep" / "b.wav").resolve()),
+    ]
+
+    # Next-to-list: no CWD match, so resolution falls back to the txt directory.
+    elsewhere = tmp_path / "lists"
+    (elsewhere / "audio" / "sub").mkdir(parents=True)
+    (elsewhere / "audio" / "one.wav").touch()
+    (elsewhere / "audio" / "sub" / "two.wav").touch()
+    listing2 = elsewhere / "list.txt"
+    listing2.write_text("audio\n", encoding="utf-8")
+
+    specs2 = expand_inputs([str(listing2)])
+    assert [s.path for s in specs2] == [
+        str((elsewhere / "audio" / "one.wav").resolve()),
+        str((elsewhere / "audio" / "sub" / "two.wav").resolve()),
+    ]
+
+
 def test_expand_inputs_dedupes_last_wins(tmp_path, wav_file):
     audio = wav_file("dup.wav")
     listing = tmp_path / "list.txt"

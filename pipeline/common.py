@@ -286,6 +286,16 @@ def _resolve_txt_entry(entry: str, txt_path: Path) -> Path:
     return (txt_path.parent / candidate).resolve()
 
 
+def _specs_for_local_path(path: Path) -> list[InputSpec]:
+    """Expand a resolved local path: directories recurse, otherwise one spec."""
+    if path.is_dir():
+        wavs = set(path.rglob("*.wav")) | set(path.rglob("*.WAV"))
+        return [InputSpec(path=normalize_path(wav), local_path=normalize_path(wav))
+                for wav in sorted(wavs)]
+    key = normalize_path(path)
+    return [InputSpec(path=key, local_path=key)]
+
+
 def expand_inputs(inputs) -> list[InputSpec]:
     """Expand CLI inputs into deduplicated work items.
 
@@ -303,9 +313,7 @@ def expand_inputs(inputs) -> list[InputSpec]:
         else:
             path = Path(text).expanduser()
             if path.is_dir():
-                wavs = set(path.rglob("*.wav")) | set(path.rglob("*.WAV"))
-                specs = [InputSpec(path=normalize_path(wav), local_path=normalize_path(wav))
-                         for wav in sorted(wavs)]
+                specs = _specs_for_local_path(path)
             elif path.is_file():
                 suffix = path.suffix.lower()
                 if suffix == ".wav":
@@ -317,8 +325,7 @@ def expand_inputs(inputs) -> list[InputSpec]:
                         if is_url(entry):
                             specs.append(InputSpec(path=entry, is_remote=True))
                         else:
-                            key = normalize_path(_resolve_txt_entry(entry, path))
-                            specs.append(InputSpec(path=key, local_path=key))
+                            specs.extend(_specs_for_local_path(_resolve_txt_entry(entry, path)))
                 else:
                     raise ValueError(f"Unsupported input (expected .wav, .txt, directory or URL): {text}")
             else:
