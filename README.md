@@ -19,15 +19,19 @@ in **one Parquet file** so reruns skip work whose inputs have not changed.
 inputs, download remote audio, dedupe, hash, skip too-short files with an INFO
 log and no row, verify each candidate with audio validation; no model is loaded
 here). Validation failures become `success=false` rows and are excluded from
-processing. Then it processes the collected items **stage by stage, in batches**:
+processing. Then it processes the collected items in **stage-major order across
+the whole collected set**:
 
-- load the step1 model once, run it over the batch, exit/unload;
-- load the step2 model once, run it over the batch, exit/unload;
-- load the step3 model once, run it over the batch, exit/unload;
-- repeat for the next batch when `--batch-size` chunks the items.
+- load the step1 model once per chunk, run step1 over **all** items (chunked by
+  `--batch-size`), exit/unload;
+- only after every step1 chunk is finished, load the step2 model once per
+  chunk and run step2 over all eligible items (chunked), exit/unload;
+- only after every step2 chunk is finished, load the step3 model once per
+  chunk and run step3 over all eligible items (chunked), exit/unload.
 
-So per batch the order is always `all items step1 -> all items step2 -> all
-items step3`, never file-by-file. Only one GPU model is resident at a time and
+So for 33 items with the default `--batch-size 32`, step1 runs chunks
+`[32, 1]`, then step2 runs chunks `[32, 1]`, then step3 runs chunks `[32, 1]` —
+step2 never starts until all step1 chunks are done. Only one GPU model is resident at a time and
 each stage subprocess exits before the next starts (`transcript serve` is not
 used here). A per-item failure records `success=false` with a message and skips
 that item's downstream stages while the rest of the batch continues. Only dirty
@@ -119,11 +123,12 @@ or force regeneration with `--force`:
 uv run transcript run recordings/ --min-duration 1.0 --force
 ```
 
-Items are processed in batches of 32 by default. `--batch-size 0` puts all
-collected items in one batch, so each model loads exactly once per `run`.
-Use a positive value to cap the batch size (e.g. `--batch-size 8`); batching is
-real and configurable, and stage ordering (`step1 -> step2 -> step3`) plus the
-one-model-at-a-time guarantee hold within every batch:
+Items are processed in stage-major order with chunks of 32 by default.
+`--batch-size 0` puts all eligible items for each stage in one chunk, so each
+model loads exactly once per `run`. Use a positive value to cap the chunk size
+(e.g. `--batch-size 8`); chunking is real and configurable, and the stage-major
+ordering (`all step1 chunks -> all step2 chunks -> all step3 chunks`) plus the
+one-model-at-a-time guarantee hold across the whole collected set:
 
 ```bash
 uv run transcript run recordings/ --batch-size 8

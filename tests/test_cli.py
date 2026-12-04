@@ -130,13 +130,18 @@ def test_batch_size_chunks_items_into_separate_model_loads(cli_env):
         "run", str(env.long_wav), str(env.listing), "--batch-size", "1",
     ])
     assert result.exit_code == 0, result.output
-    # Two batches x three stages = six model loads, one item per manifest.
+    # Stage-major: two items x three stages, one item per chunk = six loads.
     assert len(env.calls) == 6
-    assert [s for s, _ in env.calls] == ["step1", "step2", "step3", "step1", "step2", "step3"]
+    assert [s for s, _ in env.calls] == ["step1", "step1", "step2", "step2", "step3", "step3"]
     assert all(len(keys) == 1 for _, keys in env.calls)
-    # Per-batch ordering is still step1 -> step2 -> step3.
-    assert [s for s, _ in env.calls[:3]] == ["step1", "step2", "step3"]
-    assert [s for s, _ in env.calls[3:]] == ["step1", "step2", "step3"]
+    # No step2 call happens before all step1 calls complete, and no step3
+    # call happens before all step2 calls complete.
+    first_step2 = next(i for i, (s, _) in enumerate(env.calls) if s == "step2")
+    last_step1 = max(i for i, (s, _) in enumerate(env.calls) if s == "step1")
+    assert first_step2 > last_step1
+    first_step3 = next(i for i, (s, _) in enumerate(env.calls) if s == "step3")
+    last_step2 = max(i for i, (s, _) in enumerate(env.calls) if s == "step2")
+    assert first_step3 > last_step2
     rows = {r["path"]: r for r in store.read_rows()}
     assert len(rows) == 2
     assert all(r["success"] for r in rows.values())
@@ -148,10 +153,21 @@ def test_default_batch_size_chunks_at_32(cli_env, wav_file):
 
     result = env.runner.invoke(main.app, ["run"] + [str(w) for w in wavs])
     assert result.exit_code == 0, result.output
-    # Default batch-size 32: 33 items -> 2 batches x 3 stages = 6 model loads.
+    # Stage-major default batch-size 32: 33 items -> [32, 1] chunks within
+    # each stage = 6 model loads ordered step1,step1,step2,step2,step3,step3.
     assert len(env.calls) == 6
-    assert [s for s, _ in env.calls] == ["step1", "step2", "step3"] * 2
-    assert [len(keys) for _, keys in env.calls] == [32, 32, 32, 1, 1, 1]
+    assert [s for s, _ in env.calls] == ["step1", "step1", "step2", "step2", "step3", "step3"]
+    assert [len(keys) for _, keys in env.calls] == [32, 1, 32, 1, 32, 1]
+    for stage in ("step1", "step2", "step3"):
+        assert [len(keys) for s, keys in env.calls if s == stage] == [32, 1]
+    # No step2 call happens before all step1 calls complete (and likewise
+    # no step3 before all step2).
+    first_step2 = next(i for i, (s, _) in enumerate(env.calls) if s == "step2")
+    last_step1 = max(i for i, (s, _) in enumerate(env.calls) if s == "step1")
+    assert first_step2 > last_step1
+    first_step3 = next(i for i, (s, _) in enumerate(env.calls) if s == "step3")
+    last_step2 = max(i for i, (s, _) in enumerate(env.calls) if s == "step2")
+    assert first_step3 > last_step2
     rows = {r["path"]: r for r in store.read_rows()}
     assert len(rows) == 33
     assert all(r["success"] for r in rows.values())

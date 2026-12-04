@@ -2,10 +2,13 @@
 
 Execution model: collect all inputs first (expand, download, hash, validate;
 no model is loaded), then process the collected items stage by stage in
-batches. Each stage runs as one subprocess per batch -- the model is loaded
-once, every item needing that stage is processed, then the subprocess exits
-and unloads before the next stage starts. Order per batch is always
-``all items step1 -> all items step2 -> all items step3``.
+batches. Each stage chunk runs as one subprocess -- the model is loaded
+once, every item in that chunk needing the stage is processed, then the
+subprocess exits and unloads before the next chunk/stage starts.
+Order is always stage-major across the whole collected set:
+``all items step1 (chunked) -> all items step2 (chunked) -> all items step3
+(chunked)``. Step2 never starts until every step1 chunk is finished, and
+step3 never starts until every step2 chunk is finished.
 """
 
 from __future__ import annotations
@@ -126,6 +129,65 @@ def _root(
     _configure_logging(log_level)
 
 
+def _build_step2_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Build the step2 (Nemotron/vLLM) subprocess env.
+
+    ``VLLM_WORKER_MULTIPROC_METHOD`` is forced to ``spawn`` (overriding any
+    inherited ``fork`` value): importing NeMo's SALM vLLM plugin initializes
+    the CUDA driver, and forking an engine process after CUDA init hangs or
+    crashes engine-core startup. NeMo only ``setdefault()``s this variable,
+    so an inherited ``fork`` would otherwise survive and defeat it.
+    """
+    env = dict(base) if base is not None else dict(os.environ)
+    env.update(
+        {
+            "VLLM_PLUGINS": "nemo_speechlm",
+            "VLLM_MAX_AUDIO_DECODE_DURATION_S": "3600",
+            "VLLM_MAX_AUDIO_CLIP_FILESIZE_MB": "180",
+            "VLLM_USE_V2_MODEL_RUNNER": "0",
+            "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+        }
+    )
+    return env
+
+
+_CHILD_STDERR_LOG_LIMIT = 16384
+_CHILD_STDOUT_TAIL_LIMIT = 4000
+
+
+def _bounded_tail(text: str | None, limit: int) -> tuple[str, bool, int]:
+    """Return (tail, truncated, total_len) for child output logging."""
+    if not text:
+        return "", False, 0
+    total = len(text)
+    if total <= limit:
+        return text, False, total
+    return text[-limit:], True, total
+
+
+def _log_batch_child_failure(stage: str, returncode, stderr, stdout) -> None:
+    """Log a failed batch worker's output once at ERROR.
+
+    The full (bounded) stderr goes here so the root cause is visible at the
+    default INFO/ERROR level. Per-item messages stay short on purpose: this
+    single log is the canonical place for the traceback, not 32 copies of it
+    in every row's message.
+    """
+    stderr_text = stderr if isinstance(stderr, str) else (str(stderr) if stderr else "")
+    stdout_text = stdout if isinstance(stdout, str) else (str(stdout) if stdout else "")
+    err_tail, err_trunc, err_total = _bounded_tail(stderr_text.strip(), _CHILD_STDERR_LOG_LIMIT)
+    out_tail, out_trunc, out_total = _bounded_tail(stdout_text.strip(), _CHILD_STDOUT_TAIL_LIMIT)
+    trunc_note = f" (truncated: showing last {_CHILD_STDERR_LOG_LIMIT} of {err_total} chars)" if err_trunc else ""
+    message = (
+        f"{stage} batch worker failed (exit {returncode}); "
+        f"worker stderr{trunc_note}:\n{err_tail or '<empty>'}"
+    )
+    if out_tail:
+        out_note = f" (truncated: showing last {_CHILD_STDOUT_TAIL_LIMIT} of {out_total} chars)" if out_trunc else ""
+        message += f"\n{stage} batch worker stdout tail{out_note}:\n{out_tail}"
+    LOG.error(message)
+
+
 def _run_batch_stage(stage: str, manifest_items: list[dict], env=None,
                      language: str = "tl", model=None) -> dict[str, tuple[bool, str | None]]:
     """Run one stage for a batch of items; one model load per call.
@@ -151,10 +213,22 @@ def _run_batch_stage(stage: str, manifest_items: list[dict], env=None,
         else:
             command += ["--model", str(model)]
         LOG.info("RUN %s (batch of %d: %s)", " ".join(command), len(manifest_items), stage)
-        result = subprocess.run(
-            command, cwd=str(Path.cwd()), env=env,
-            capture_output=True, text=True, check=True,
-        )
+        try:
+            result = subprocess.run(
+                command, cwd=str(Path.cwd()), env=env,
+                capture_output=True, text=True, check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            # Surface the real child traceback at the default log level: it
+            # was previously only emitted at DEBUG on success, so engine-core
+            # failures (e.g. RuntimeError from fork+CUDA) were invisible.
+            _log_batch_child_failure(stage, exc.returncode, exc.stderr, exc.stdout)
+            raise
+        if result.returncode != 0:  # defensive: non-zero without check=True
+            _log_batch_child_failure(stage, result.returncode, result.stderr, result.stdout)
+            raise subprocess.CalledProcessError(
+                result.returncode, command, output=result.stdout, stderr=result.stderr,
+            )
         if result.stdout.strip():
             LOG.info("%s batch: %s", stage, result.stdout.strip())
         if result.stderr.strip():
@@ -199,13 +273,23 @@ def _validate_audio(audio: Path) -> object:
 
 
 def _error_message(exc: Exception) -> str:
-    """Include worker stderr in the row's message when available."""
-    message = f"{type(exc).__name__}: {exc}"
+    """Summarize a failure for a row's message without dumping worker logs.
+
+    The full worker stderr is logged once at ERROR by
+    ``_log_batch_child_failure``; copying it into every item's message would
+    repeat a large traceback once per row, so only the last stderr line is
+    kept here as a hint.
+    """
+    message = f"{type(exc).__name__}: {exc}".strip()
     stderr = getattr(exc, "stderr", None)
     if stderr:
-        tail = "\n".join(str(stderr).strip().splitlines()[-20:])
-        if tail:
-            message += f"\n{tail}"
+        lines = [ln.strip() for ln in str(stderr).strip().splitlines() if ln.strip()]
+        if lines:
+            hint = lines[-1][-500:]
+            if hint and hint not in message[-500:]:
+                message += f" [worker stderr last line: {hint}]"
+    if len(message) > 2000:
+        message = message[:2000] + "… [truncated]"
     return message
 
 
@@ -263,8 +347,9 @@ def run(
     ),
     batch_size: int = typer.Option(
         32, "--batch-size", min=0,
-        help="Items per batch (stages run as all-step1, all-step2, all-step3 per "
-        "batch). Defaults to 32; 0 means all collected items in one batch.",
+        help="Items per chunk within each stage (stage-major order: all of step1, "
+        "then all of step2, then all of step3). Defaults to 32; 0 means all "
+        "eligible items for that stage in one chunk.",
     ),
     log_level: str | None = typer.Option(
         None, "--log-level", help="Override the logging level for this run."
@@ -286,15 +371,7 @@ def run(
 
     env_base = os.environ.copy()
     env_base["CUDA_VISIBLE_DEVICES"] = str(gpu)
-    env_nemo = env_base.copy()
-    env_nemo.update(
-        {
-            "VLLM_PLUGINS": "nemo_speechlm",
-            "VLLM_MAX_AUDIO_DECODE_DURATION_S": "3600",
-            "VLLM_MAX_AUDIO_CLIP_FILESIZE_MB": "180",
-            "VLLM_USE_V2_MODEL_RUNNER": "0",
-        }
-    )
+    env_nemo = _build_step2_env(env_base)
     env_other = env_base.copy()
     for key in ("VLLM_PLUGINS", "VLLM_USE_V2_MODEL_RUNNER"):
         env_other.pop(key, None)
@@ -356,44 +433,56 @@ def run(
         merged = merge_rows(existing, cached_rows + early_rows + list(pending_rows.values()))
         write_rows(merged)
 
-    chunks = _chunk(work_items, batch_size)
-    if chunks:
-        LOG.info("PROCESS %d item(s) in %d batch(es) (batch-size %d)",
-                 len(work_items), len(chunks), batch_size)
-    for batch_index, chunk in enumerate(chunks):
-        LOG.info("BATCH %d/%d: %d item(s)", batch_index + 1, len(chunks), len(chunk))
-        with tempfile.TemporaryDirectory(prefix="transcript-batch-") as batch_dir:
-            work = Path(batch_dir)
-            # Per-item files shared across the three stage subprocesses.
-            paths: dict[str, dict[str, Path]] = {}
-            for idx, item in enumerate(chunk):
-                item_dir = work / f"item-{idx}"
-                item_dir.mkdir(parents=True, exist_ok=True)
-                item_paths = {
-                    "step1": item_dir / "whisper.json",
-                    "step2": item_dir / "nemotron.json",
-                    "step3": item_dir / "final.json",
-                }
-                paths[item.spec.path] = item_paths
-                # Materialize cached step payloads so clean stages and the
-                # step3 join have their inputs on disk.
-                if item.steps.get("step1"):
-                    item_paths["step1"].write_text(item.steps["step1"], encoding="utf-8")
-                if item.steps.get("step2"):
-                    item_paths["step2"].write_text(item.steps["step2"], encoding="utf-8")
-                # Interim row: not complete until all dirty stages have run.
-                pending_rows[item.spec.path] = make_row(
-                    item.spec, item.digest, dict(item.steps), False,
-                    "interrupted: batch did not complete (rerun to resume)", provenance,
-                )
-            _persist()
+    # Stage-major order across the whole collected set: run step1 over ALL
+    # items (chunked by batch_size), then step2 over ALL eligible items
+    # (chunked), then step3 over ALL eligible items (chunked). A later stage
+    # never starts until every chunk of the earlier stage is finished.
+    # Per-item failures skip downstream stages; clean/cached stages are
+    # excluded from each stage's manifests. One subprocess/model load runs
+    # per stage per chunk, with an atomic parquet persist after each chunk.
+    for item in work_items:
+        # Interim row: not complete until all dirty stages have run.
+        pending_rows[item.spec.path] = make_row(
+            item.spec, item.digest, dict(item.steps), False,
+            "interrupted: batch did not complete (rerun to resume)", provenance,
+        )
+    if work_items:
+        _persist()
 
-            for stage in STAGES:
-                needing = [it for it in chunk if not it.failed and stage in it.dirty]
-                if not needing:
-                    continue
+    for stage in STAGES:
+        needing_all = [it for it in work_items if not it.failed and stage in it.dirty]
+        if not needing_all:
+            continue
+        chunks = _chunk(needing_all, batch_size)
+        LOG.info("STAGE %s: %d item(s) in %d chunk(s) (batch-size %d)",
+                 stage, len(needing_all), len(chunks), batch_size)
+        for chunk_index, chunk in enumerate(chunks):
+            LOG.info("BATCH %s %d/%d: %d item(s)",
+                     stage, chunk_index + 1, len(chunks), len(chunk))
+            with tempfile.TemporaryDirectory(prefix="transcript-batch-") as batch_dir:
+                work = Path(batch_dir)
+                # Per-item files for this stage chunk only. Step payloads
+                # from earlier stages (or the cache) are re-materialized
+                # from item.steps so the stage join has its inputs on disk;
+                # earlier chunk temp dirs are already gone at this point.
+                paths: dict[str, dict[str, Path]] = {}
+                for idx, item in enumerate(chunk):
+                    item_dir = work / f"item-{idx}"
+                    item_dir.mkdir(parents=True, exist_ok=True)
+                    item_paths = {
+                        "step1": item_dir / "whisper.json",
+                        "step2": item_dir / "nemotron.json",
+                        "step3": item_dir / "final.json",
+                    }
+                    paths[item.spec.path] = item_paths
+                    if stage == "step3":
+                        if item.steps.get("step1"):
+                            item_paths["step1"].write_text(item.steps["step1"], encoding="utf-8")
+                        if item.steps.get("step2"):
+                            item_paths["step2"].write_text(item.steps["step2"], encoding="utf-8")
+
                 manifest: list[dict] = []
-                for it in needing:
+                for it in chunk:
                     p = paths[it.spec.path]
                     if stage == "step1":
                         manifest.append({"key": it.spec.path, "audio": str(it.audio),
@@ -418,8 +507,8 @@ def run(
                 except Exception as exc:  # noqa: BLE001 - whole-batch failure
                     message = _error_message(exc)
                     LOG.error("BATCH %s failed for %d item(s): %s",
-                              stage, len(needing), message)
-                    for it in needing:
+                              stage, len(chunk), message)
+                    for it in chunk:
                         it.failed = True
                         it.message = f"{it.spec.path} [{stage} batch]: {message}"
                         LOG.error("FAILED %s: %s", it.spec.path, it.message)
@@ -427,7 +516,7 @@ def run(
                             it.spec, it.digest, dict(it.steps), False, it.message, provenance)
                     _persist()
                     continue
-                for it in needing:
+                for it in chunk:
                     outcome = outcomes.get(it.spec.path)
                     if outcome is None:
                         it.failed = True
@@ -450,7 +539,7 @@ def run(
                         it.failed = True
                         it.message = f"{it.spec.path} [{stage}]: {_error_message(exc)}"
                         LOG.error("FAILED %s: %s", it.spec.path, it.message)
-                # Refresh interim/final rows for this batch, then persist.
+                # Refresh interim/final rows for this chunk, then persist.
                 for it in chunk:
                     if it.failed:
                         pending_rows[it.spec.path] = make_row(
