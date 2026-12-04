@@ -304,3 +304,69 @@ def test_stage_subprocess_crash_preserves_partial_results_and_marks_remainder_fa
     # Parquet was persisted after the partial (crash) and after stages.
     # At minimum: interim + step1 + step2(partial) + step3 + final = 5 writes.
     # We already asserted that via other tests; no need to count here.
+
+
+def test_rerun_after_step2_failure_skips_cached_step1(cli_env, monkeypatch):
+    """A stage-2 failure caches step1; a rerun must not call step1 again for that item."""
+    env = cli_env
+    long_key = str(env.long_wav.resolve())
+    remote_key = "https://youtu.be/abc123XYZ09"
+
+    # First run: step2 fails for the local wav only; remote succeeds fully.
+    orig_fake = main._run_batch_stage
+
+    def failing_batch(stage, manifest_items, env=None, language="tl", model=None, batch_size=32, **kwargs):
+        # Record every batch call in env.calls (avoid shadowing the env param).
+        env_calls = cli_env.calls
+        env_calls.append((stage, [m["key"] for m in manifest_items]))
+        if stage == "step2":
+            outcomes = {}
+            for item in manifest_items:
+                if item["key"] == long_key:
+                    outcomes[item["key"]] = (False, "model exploded")
+                else:
+                    Path(item["output"]).write_text(json.dumps({"stage": stage}), encoding="utf-8")
+                    outcomes[item["key"]] = (True, None)
+            return outcomes
+        outcomes = {}
+        for item in manifest_items:
+            Path(item["output"]).write_text(json.dumps({"stage": stage}), encoding="utf-8")
+            outcomes[item["key"]] = (True, None)
+        return outcomes
+
+    monkeypatch.setattr(main, "_run_batch_stage", failing_batch)
+
+    result = env.runner.invoke(main.app, ["run", str(env.long_wav), str(env.listing)])
+    assert result.exit_code == 0, result.output
+    rows = {r["path"]: r for r in store.read_rows()}
+    assert rows[long_key]["success"] is False
+    assert json.loads(rows[long_key]["step1"]) == {"stage": "step1"}
+    assert rows[long_key]["step2"] is None and rows[long_key]["step3"] is None
+    assert rows[remote_key]["success"] is True
+
+    # Second run: all stages succeed. Step1 should NOT be rerun for the cached item.
+    env.calls.clear()
+
+    def succeeding_batch(stage, manifest_items, env=None, language="tl", model=None, batch_size=32, **kwargs):
+        cli_env.calls.append((stage, [m["key"] for m in manifest_items]))
+        outcomes = {}
+        for item in manifest_items:
+            Path(item["output"]).write_text(json.dumps({"stage": stage}), encoding="utf-8")
+            outcomes[item["key"]] = (True, None)
+        return outcomes
+
+    monkeypatch.setattr(main, "_run_batch_stage", succeeding_batch)
+
+    result2 = env.runner.invoke(main.app, ["run", str(env.long_wav), str(env.listing)])
+    assert result2.exit_code == 0, result2.output
+
+    # No step1 batch should run: long_wav's step1 is cached, remote is fully cached.
+    assert "step1" not in [s for s, _ in env.calls]
+    # Only the previously failed item needs step2 and step3.
+    assert [keys for s, keys in env.calls if s == "step2"] == [[long_key]]
+    assert [keys for s, keys in env.calls if s == "step3"] == [[long_key]]
+
+    rows2 = {r["path"]: r for r in store.read_rows()}
+    assert rows2[long_key]["success"] is True
+    assert all(json.loads(rows2[long_key][s]) == {"stage": s} for s in ("step1", "step2", "step3"))
+    assert rows2[remote_key]["success"] is True

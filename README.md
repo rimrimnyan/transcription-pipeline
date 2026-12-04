@@ -73,13 +73,24 @@ or `manifest.json` files are produced.
 | `source_sha256` | string | Canonical JSON map of pipeline source-file hashes (manifest semantics). |
 
 Stage payloads stay JSON strings so the parquet schema stays stable while stage
-schemas evolve. The provenance columns are stored per row: a row is skipped only
-when its path, audio hash, provenance and schema version all match the current run.
-Changing a stage's provenance invalidates that stage and every downstream stage.
-Failures are isolated per item: a bad file produces `success=false` with a useful
-`message` (and any partial step columns) while the rest of the batch continues.
-Writes use a temporary file plus atomic replace, and repeated inputs are deduped
-by `path` with the last row winning.
+schemas evolve. The provenance columns are stored per row. Caching is per-stage
+and payload/provenance-based — `success` is not a cache signal: a stage is
+skipped whenever its output is already present and valid (non-empty JSON string),
+even if the row's overall `success` is `False` (so a step2 failure does not
+force Whisper to rerun). A row is fully skipped only when no stage is dirty.
+Global invalidation still marks all stages dirty when any of these change:
+`--force`, missing row, audio hash, `schema_version`, or `pipeline_version`.
+Otherwise each stage is decided independently: step1 is dirty if its payload is
+missing/empty, `whisper_language` differs, or step1 source hashes differ; step2
+if its payload is missing/empty, `nemotron_model` differs, step2 source hashes
+differ, or step1 is dirty; step3 if its payload is missing/empty, `qwen_model`
+differs, step3 source hashes differ, or step1/step2 are dirty. Downstream
+propagation is automatic (dirty step1 → step2 → step3; dirty step2 → step3).
+Changing a stage's provenance therefore invalidates that stage and every
+downstream stage. Failures are isolated per item: a bad file produces
+`success=false` with a useful `message` (and any partial step columns) while
+the rest of the batch continues. Writes use a temporary file plus atomic
+replace, and repeated inputs are deduped by `path` with the last row winning.
 
 ## Setup
 

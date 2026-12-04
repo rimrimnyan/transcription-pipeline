@@ -470,10 +470,16 @@ def dirty_steps(
 ) -> list[str]:
     """Stages needing a rerun for ``(path, hash, provenance)``.
 
-    An unchanged path + hash + provenance skips every stage unless ``force``.
-    A changed provenance field invalidates its stage and everything downstream.
+    Global invalidation (``force``, missing row, audio hash change,
+    ``schema_version`` or ``pipeline_version`` change) marks every stage
+    dirty.  Otherwise each stage is decided independently from its payload
+    and provenance, with downstream propagation (dirty step1 -> step2 ->
+    step3, dirty step2 -> step3).  ``row.success`` is never used as a
+    global dirty signal: a stage is skipped whenever its output is already
+    present and valid, even if the row's overall ``success`` is False.
     """
-    if (force or not row or not row.get("success") or row.get("hash") != digest
+    if (force or not row
+            or row.get("hash") != digest
             or row.get("schema_version") != provenance.get("schema_version")
             or row.get("pipeline_version") != provenance.get("pipeline_version")):
         return list(STAGES)
@@ -483,15 +489,26 @@ def dirty_steps(
         old_sources = json.loads(row.get("source_sha256") or "{}")
     except (TypeError, ValueError):
         old_sources = {}
-    new_sources = json.loads(provenance.get("source_sha256") or "{}")
+    try:
+        new_sources = json.loads(provenance.get("source_sha256") or "{}")
+    except (TypeError, ValueError):
+        new_sources = {}
+
+    # Per-stage dirtiness: payload missing/empty, provenance field, or
+    # source hashes for that stage.
     for stage in STAGES:
+        payload = row.get(stage)
+        # Treat None, missing key, or empty/whitespace-only string as missing.
+        if payload is None or (isinstance(payload, str) and not payload.strip()):
+            dirty.add(stage)
+            continue
         if any(row.get(field) != provenance.get(field) for field in STAGE_PROVENANCE[stage]):
             dirty.add(stage)
+            continue
         if any(old_sources.get(name) != new_sources.get(name)
                for name in STAGE_SOURCES[stage]):
             dirty.add(stage)
-        if not row.get(stage):  # missing/partial results must be regenerated
-            dirty.add(stage)
+
     # Downstream stages consume upstream output; always recompute them together.
     if "step1" in dirty:
         dirty.add("step2")
