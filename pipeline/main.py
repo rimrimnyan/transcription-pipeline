@@ -63,7 +63,14 @@ try:
         speech_ratio,
     )
     from .remote import download_audio
-    from .store import PARQUET_PATH, read_rows, write_rows
+    from .store import (
+        PARQUET_PATH,
+        SKIP_HASHES_PATH,
+        read_rows,
+        read_skip_hashes,
+        write_rows,
+        write_skip_hashes,
+    )
 except ImportError:  # direct execution: python pipeline/main.py
     from common import (
         DOWNLOADS_DIR_NAME,
@@ -87,7 +94,14 @@ except ImportError:  # direct execution: python pipeline/main.py
         speech_ratio,
     )
     from remote import download_audio
-    from store import PARQUET_PATH, read_rows, write_rows
+    from store import (
+        PARQUET_PATH,
+        SKIP_HASHES_PATH,
+        read_rows,
+        read_skip_hashes,
+        write_rows,
+        write_skip_hashes,
+    )
 
 BASE = Path(__file__).resolve().parent
 REPO_ROOT = BASE.parent
@@ -432,6 +446,11 @@ def run(
         return
 
     existing = read_rows()
+    # Persistent silence skips: load once per run (a corrupt file warns once and
+    # is treated as empty), accumulate new ones in memory, write the union once
+    # at the end of collection. Cached transcripts always win over this list.
+    skipped_hashes = read_skip_hashes()
+    new_skip_hashes: set[str] = set()
     # These indexes are only for the collection-time gate/staleness lookup.
     # The parquet itself is always rewritten via merge_rows, which is the one
     # content-aware upsert and rebuilds its own indexes as rows move.
@@ -507,7 +526,8 @@ def run(
             else:
                 if not audio.is_file():
                     raise FileNotFoundError(f"Audio file not found: {audio}")
-                digest = file_hash(audio)
+                # digest was computed once above; duration skips never reach the
+                # skip-hash lookup and are never recorded there.
                 if is_too_short(audio, min_duration):
                     LOG.info(
                         "SKIP %s: duration below --min-duration (%.3fs); no parquet row",
@@ -515,9 +535,19 @@ def run(
                     )
                     skipped += 1
                     continue
+                if digest and digest in skipped_hashes and not force:
+                    LOG.info(
+                        "SKIP %s: audio hash %s previously skipped for low speech ratio "
+                        "in %s; no parquet row, no model (use --force to retry)",
+                        spec.path, digest, SKIP_HASHES_PATH,
+                    )
+                    skipped += 1
+                    continue
                 info = _validate_audio(audio)
                 duration = float(info.duration)
                 if _speech_gate_excludes(audio, spec.path, min_speech_ratio):
+                    if digest:
+                        new_skip_hashes.add(digest)
                     skipped += 1
                     continue
         except Exception as exc:  # noqa: BLE001 - isolate this item's failure
@@ -550,6 +580,30 @@ def run(
         work_items.append(item)
         if digest:
             collected[digest] = item
+
+    # Persist the union once, after collection and before any stage/model runs.
+    # Re-read just before writing so hashes added by another run since the
+    # initial read are preserved (there is still a tiny unguarded window: no
+    # locking is used and the last writer wins). Hashes with a transcripts row
+    # are pruned by the writer, since cached work always wins over this list.
+    # A failure to persist is only a warning: it must never abort transcript
+    # processing. One temp-file write plus os.replace means a crash can never
+    # leave a partially written parquet; with no new skips the file is left
+    # untouched (and is not created at all until the first silence skip).
+    if new_skip_hashes:
+        try:
+            current_hashes = read_skip_hashes()
+            write_skip_hashes(
+                skipped_hashes | current_hashes | new_skip_hashes,
+                transcript_hashes=by_hash.keys(),
+            )
+        except Exception as exc:  # noqa: BLE001 - skip cache is best-effort
+            LOG.warning("Could not write %s (%s); continuing without persisting "
+                        "the new silence skips: %s",
+                        SKIP_HASHES_PATH, type(exc).__name__, exc)
+        else:
+            LOG.info("Recorded %d new silent hash(es) in %s",
+                     len(new_skip_hashes), SKIP_HASHES_PATH)
 
     # Rows for work items, keyed by path; updated after every stage so a crash
     # keeps partial step payloads (atomic parquet writes throughout). make_row

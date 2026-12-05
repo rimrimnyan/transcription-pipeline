@@ -1,13 +1,15 @@
-"""Parquet persistence for transcription results.
+"""Parquet persistence for transcription results and silence-skip hashes.
 
-The output location is intentionally fixed: ``./transcripts.parquet`` relative
-to the current working directory.  Writes go to a temporary file in the same
-directory and are then atomically replaced.
+Both output locations are intentionally fixed relative to the current working
+directory: ``./transcripts.parquet`` and ``./skip_hashes.parquet``. Writes go
+to a temporary file in the same directory and are then atomically replaced.
 """
 from __future__ import annotations
 
+import logging
 import os
 import tempfile
+from collections.abc import Collection
 from pathlib import Path
 
 import pyarrow as pa
@@ -19,6 +21,12 @@ except ImportError:  # direct execution: python pipeline/main.py
     from common import COLUMNS, transcript_text
 
 PARQUET_PATH = Path("transcripts.parquet")
+SKIP_HASHES_PATH = Path("skip_hashes.parquet")
+LOG = logging.getLogger("transcript")
+
+# Single-column cache of audio hashes rejected by the collection-time speech
+# gate. No index column; values are written sorted and deduplicated.
+SKIP_HASH_SCHEMA = pa.schema([("hash", pa.string())])
 
 # Step payloads and provenance are JSON strings on purpose: the parquet schema
 # stays stable while the serialized stage schemas can evolve independently.
@@ -74,6 +82,63 @@ def write_rows(rows, path: Path | str = PARQUET_PATH) -> Path:
     normalized = [{name: row.get(name) for name in SCHEMA.names} for row in rows]
     table = pa.Table.from_pylist(normalized, schema=SCHEMA)
 
+    descriptor, temp_name = tempfile.mkstemp(
+        dir=str(parquet.parent), prefix=f".{parquet.name}.", suffix=".tmp"
+    )
+    os.close(descriptor)
+    temporary = Path(temp_name)
+    try:
+        pq.write_table(table, temporary)
+        os.replace(temporary, parquet)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return parquet
+
+
+def read_skip_hashes(path: Path | str = SKIP_HASHES_PATH) -> set[str]:
+    """Load hashes skipped by the speech gate; missing/corrupt means empty.
+
+    A corrupt, zero-byte or unreadable file is a recoverable condition: one
+    warning is logged and the run treats the cache as empty (the next silence
+    skip rewrites it). It never aborts collection. Invalid values (nulls or
+    non-strings) are ignored, also with a warning.
+    """
+    parquet = Path(path)
+    if not parquet.is_file():
+        return set()
+    try:
+        table = pq.read_table(parquet)
+    except Exception as exc:  # noqa: BLE001 - defensive: never abort collection
+        LOG.warning("Could not read %s (%s); treating it as empty: %s",
+                    parquet, type(exc).__name__, exc)
+        return set()
+    if "hash" not in table.column_names:
+        LOG.warning("%s has no 'hash' column; treating it as empty", parquet)
+        return set()
+    values = table.column("hash").to_pylist()
+    hashes = {value for value in values if isinstance(value, str) and value}
+    invalid = sum(1 for value in values if not isinstance(value, str) or not value)
+    if invalid:
+        LOG.warning("Ignored %d invalid hash value(s) in %s", invalid, parquet)
+    return hashes
+
+
+def write_skip_hashes(
+    hashes,
+    path: Path | str = SKIP_HASHES_PATH,
+    transcript_hashes: Collection[str] | None = None,
+) -> Path:
+    """Atomically replace the skip-hash parquet with sorted, unique hashes.
+
+    ``transcript_hashes`` (the by-hash keys of ``transcripts.parquet``) are
+    pruned on write: an existing transcript row always wins over the skip list.
+    """
+    parquet = Path(path)
+    parquet.parent.mkdir(parents=True, exist_ok=True)
+    excluded = set(transcript_hashes or ())
+    values = sorted({str(value) for value in hashes if value} - excluded)
+    table = pa.Table.from_pydict({"hash": values}, schema=SKIP_HASH_SCHEMA)
     descriptor, temp_name = tempfile.mkstemp(
         dir=str(parquet.parent), prefix=f".{parquet.name}.", suffix=".tmp"
     )

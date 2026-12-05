@@ -2,7 +2,8 @@
 
 Three-stage speech transcription with speaker labels, using Whisper, Nemotron and
 Qwen. Each model is loaded **once per stage** (one subprocess per stage) and results are cached
-in **one Parquet file** so reruns skip work whose inputs have not changed.
+in Parquet files (`transcripts.parquet` for results, plus a small `skip_hashes.parquet`
+silence-skip list) so reruns skip work whose inputs have not changed.
 
 ## Pipeline
 
@@ -17,9 +18,11 @@ in **one Parquet file** so reruns skip work whose inputs have not changed.
 
 `pipeline/main.py` runs in two phases. First it **collects** every item (expand
 inputs, download remote audio, dedupe, hash, skip too-short files with an INFO
-log and no row, optionally apply the speech-ratio gate, and verify each new
-candidate with audio validation; no model is loaded here). Paths that already
-have a parquet row skip these collection-time checks entirely. Validation
+log and no row, consult the persistent silence-skip list, optionally apply the
+speech-ratio gate, and verify each new candidate with audio validation; no model
+is loaded here). Paths that already have a `transcripts.parquet` row skip these
+collection-time checks entirely, and a hash already recorded as silent in
+`./skip_hashes.parquet` is skipped before any measurement or model run. Validation
 failures become `success=false` rows and are excluded from processing. Then it
 processes the collected items in **stage-major order across the whole collected
 set**:
@@ -180,6 +183,62 @@ invalidate stages; a missing file reuses the stored hash).
 uv run transcript run recordings/ --min-speech-ratio 0.1
 ```
 
+### Persistent silence skips: `./skip_hashes.parquet`
+
+A file rejected by the speech gate is remembered by its SHA-256 in a second
+fixed-path parquet file, `./skip_hashes.parquet` (one string column `hash`, no
+index). Later runs skip those exact bytes **before any speech measurement or
+model runs**, with an INFO log naming the path and hash — no transcript row, no
+failure row, no stage manifest entry. `*.parquet` is gitignored, so neither
+output file is committed.
+
+Collection order for each candidate:
+
+1. Expand inputs / download remote audio.
+2. Hash the audio once, up front, when the file is readable (for a URL this is
+   the downloaded WAV, never the URL string) — the same SHA-256 used for
+   transcript dedupe.
+3. Skip files below `--min-duration` (INFO log, no row). These are **not**
+   recorded in `skip_hashes.parquet`.
+4. If that hash already has a `transcripts.parquet` row (content-keyed match;
+   a path match also bypasses), cached work wins: the skip list is **not**
+   consulted and the usual cache/bypass behavior applies.
+5. Otherwise, unless `--force` is set, a hash found in `skip_hashes.parquet` is
+   skipped with an INFO log naming the path and hash (`no parquet row, no
+   model`). `--force` bypasses only this lookup: duration, validation and the
+   speech gate still run as today.
+6. For the remaining new candidates, validate the audio and run the speech-ratio
+   gate. On failure, log the existing INFO skip and remember the hash; on a
+   measurement error, warn and proceed as before.
+7. Build stage manifests only from the collected items.
+
+The hash set is loaded once at the start of a run; new rejections accumulate in
+memory and the **union of that initial read, a fresh re-read just before the
+write, and the new hashes is written once at the end of collection**, before any
+model is loaded. Hashes that now have a `transcripts.parquet` row are pruned on
+write, since cached work wins over a stale skip entry. Writes are sorted,
+deduplicated and atomic (temp file in the same directory plus `os.replace`), so
+the file is created lazily on the first silence skip and never churns or ends up
+partially written; no `.tmp` leftovers remain. If the write fails, a warning is
+logged and the run continues — the skip cache is best-effort and never aborts
+transcript processing. If the file is missing, that is fine; if it is empty,
+corrupt or unreadable, a warning is logged and it is treated as empty for that
+run (the next silence skip rewrites it). Invalid (null/non-string) values are
+ignored with a warning.
+
+Concurrent runs are **not locked**: the re-read before writing preserves hashes
+added by another run in the usual case, but a tiny race window remains where the
+last writer wins. Single-runner use is the expected mode — run one `transcript`
+process at a time against a given working directory.
+
+`--min-speech-ratio 0.0` disables the *measurement* but does **not** bypass the
+persisted list: previously recorded hashes still skip. To retry a silence false
+positive, use `--force` — it re-runs the measurement (and stages) even for a
+hash in the list; use a lower threshold at the same time to let the file pass.
+If the new measurement still fails, the hash stays in the list (deduplicated).
+Once any `transcripts.parquet` row exists for those bytes, that row wins over a
+stale skip-hash entry on subsequent runs.
+
 ## Content-keyed dedupe
 
 Rows are upserted by **content hash first, path second** (`merge_rows` in
@@ -250,7 +309,8 @@ uv run transcript serve --gpu 0
 
 - `pipeline/main.py` — Typer CLI, collect-then-batch orchestration and error isolation
 - `pipeline/common.py` — pure helpers: input expansion, rows, merge, staleness, audio checks
-- `pipeline/store.py` — parquet schema, atomic read/write (`./transcripts.parquet`)
+- `pipeline/store.py` — parquet schema, atomic read/write for `./transcripts.parquet`
+  and the single-column `./skip_hashes.parquet` cache
 - `pipeline/remote.py` — yt-dlp/ffmpeg download cache
 - `pipeline/batch_worker.py` — batch entry point: loads one model once, loops a manifest, records per-item errors
 - `pipeline/*_worker.py` — individual stages (importable `load_model`/`transcribe`/`reconcile` plus thin single-file CLI)

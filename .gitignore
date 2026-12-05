@@ -7,7 +7,10 @@ __pycache__/
 
 # Pipeline outputs, downloads and logs
 results/
-transcripts.parquet
+# transcripts.parquet and skip_hashes.parquet (and any other parquet output)
+*.parquet
+# Local backups (e.g. transcripts.parquet.bak)
+*.bak
 downloads/
 *.log
 
