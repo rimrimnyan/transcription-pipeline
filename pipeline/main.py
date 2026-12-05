@@ -47,6 +47,7 @@ try:
         QWEN_MODEL,
         STAGES,
         InputSpec,
+        audio_duration,
         build_provenance,
         canonical_json,
         dirty_steps,
@@ -57,6 +58,7 @@ try:
         make_row,
         merge_rows,
         read_json,
+        speech_ratio,
     )
     from .remote import download_audio
     from .store import PARQUET_PATH, read_rows, write_rows
@@ -67,6 +69,7 @@ except ImportError:  # direct execution: python pipeline/main.py
         QWEN_MODEL,
         STAGES,
         InputSpec,
+        audio_duration,
         build_provenance,
         canonical_json,
         dirty_steps,
@@ -77,6 +80,7 @@ except ImportError:  # direct execution: python pipeline/main.py
         make_row,
         merge_rows,
         read_json,
+        speech_ratio,
     )
     from remote import download_audio
     from store import PARQUET_PATH, read_rows, write_rows
@@ -302,6 +306,33 @@ def _validate_audio(audio: Path) -> object:
     return info
 
 
+def _speech_gate_excludes(audio: Path, path: str, min_speech_ratio: float) -> bool:
+    """True when a *new* item falls below the collection-time energy gate.
+
+    The gate is not stage provenance and never touches existing parquet rows;
+    callers invoke it only during collection. A failed measurement is a warning
+    (not a skip and not a failure row), so audio is never silently dropped
+    because of a decoder quirk.
+    """
+    if min_speech_ratio <= 0:
+        return False
+    try:
+        measured = speech_ratio(audio)
+    except Exception as exc:  # noqa: BLE001 - per-item, never abort collection
+        LOG.warning("Could not measure speech ratio for %s: %s; proceeding without the gate",
+                    path, _error_message(exc))
+        return False
+    if measured.ratio < min_speech_ratio:
+        LOG.info(
+            "SKIP %s: speech ratio %.3f below --min-speech-ratio %.3f "
+            "(max %.1f dBFS, noise floor %.1f dBFS, %d/%d frames); no parquet row",
+            path, measured.ratio, min_speech_ratio, measured.max_dbfs,
+            measured.noise_floor_dbfs, measured.active_frames, measured.frames,
+        )
+        return True
+    return False
+
+
 def _error_message(exc: Exception) -> str:
     """Summarize a failure for a row's message without dumping worker logs.
 
@@ -363,6 +394,12 @@ def run(
         0.5, "--min-duration", min=0.0,
         help="Skip wav files shorter than this many seconds (inclusive threshold).",
     ),
+    min_speech_ratio: float = typer.Option(
+        0.0, "--min-speech-ratio", min=0.0, max=1.0,
+        help="Collection-time energy gate: skip NEW wav files whose active-speech "
+             "frame fraction is below this value (0.0 = disabled). Paths already "
+             "in the parquet are never gated.",
+    ),
     force: bool = typer.Option(
         False, "--force", "-f", help="Rerun all stages, ignoring cached results."
     ),
@@ -407,8 +444,17 @@ def run(
     work_items: list[_Item] = []
     skipped = 0
     for spec in specs:
+        # A path already in the parquet passed collection in a previous run.
+        # The speech gate is a collection-time-only concern, NOT stage
+        # provenance: never re-run collection-time audio checks (duration,
+        # validation, energy gate) for such paths. Enabling a stricter gate
+        # cannot skip, drop or fail an already-collected row; normal per-stage
+        # cache/staleness logic decides what to do with it. Hashing still runs
+        # when the file is readable so byte changes keep invalidating stages.
+        old_row = by_path.get(spec.path)
         steps = empty_steps()
         digest = None
+        duration = 0.0
         row_spec = spec
         try:
             if spec.is_remote:
@@ -418,24 +464,42 @@ def run(
             else:
                 audio = Path(spec.local_path or spec.path)
 
-            if not audio.is_file():
-                raise FileNotFoundError(f"Audio file not found: {audio}")
-            digest = file_hash(audio)
-            if is_too_short(audio, min_duration):
-                LOG.info(
-                    "SKIP %s: duration below --min-duration (%.3fs); no parquet row",
-                    spec.path, min_duration,
-                )
-                skipped += 1
-                continue
-            info = _validate_audio(audio)
+            if old_row is not None:
+                # Bypass all collection-time gates for an existing row. Only
+                # read the hash/header for staleness; even a missing or
+                # unreadable file leaves the row to the cache logic instead of
+                # turning it into a new failure.
+                if audio.is_file():
+                    digest = file_hash(audio)
+                    try:
+                        duration = audio_duration(audio)
+                    except Exception:  # header only; stages report decode errors
+                        LOG.debug("Cannot read duration for cached %s", spec.path, exc_info=True)
+                else:
+                    digest = old_row.get("hash")
+                    LOG.warning("Audio file missing for cached row %s: %s", spec.path, audio)
+            else:
+                if not audio.is_file():
+                    raise FileNotFoundError(f"Audio file not found: {audio}")
+                digest = file_hash(audio)
+                if is_too_short(audio, min_duration):
+                    LOG.info(
+                        "SKIP %s: duration below --min-duration (%.3fs); no parquet row",
+                        spec.path, min_duration,
+                    )
+                    skipped += 1
+                    continue
+                info = _validate_audio(audio)
+                duration = float(info.duration)
+                if _speech_gate_excludes(audio, spec.path, min_speech_ratio):
+                    skipped += 1
+                    continue
         except Exception as exc:  # noqa: BLE001 - isolate this item's failure
             message = _error_message(exc)
             LOG.error("FAILED %s: %s", spec.path, message)
             early_rows.append(make_row(row_spec, digest, steps, False, message, provenance))
             continue
 
-        old_row = by_path.get(spec.path)
         dirty = dirty_steps(old_row, digest, provenance, force)
         if old_row and not dirty:
             LOG.info("SKIP %s: unchanged path, hash and provenance", spec.path)
@@ -448,10 +512,12 @@ def run(
                 if stage not in dirty and old_row.get(stage):
                     steps[stage] = old_row[stage]
         work_items.append(_Item(spec=row_spec, audio=Path(audio), digest=digest,
-                                duration=float(info.duration), dirty=dirty, steps=steps))
+                                duration=duration, dirty=dirty, steps=steps))
 
     # Rows for work items, keyed by path; updated after every stage so a crash
-    # keeps partial step payloads (atomic parquet writes throughout).
+    # keeps partial step payloads (atomic parquet writes throughout). make_row
+    # derives `text` from the step3 payload, so interim rows and failures at or
+    # before step3 leave it null.
     pending_rows: dict[str, dict] = {}
 
     def _persist() -> None:

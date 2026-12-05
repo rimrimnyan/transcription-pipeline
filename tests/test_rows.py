@@ -21,7 +21,15 @@ from pipeline.common import (
     is_stale,
     make_row,
     merge_rows,
+    transcript_text,
 )
+
+STEP3_TURNS = [
+    {"id": 0, "speaker": "SPEAKER_00", "text": "hello there"},
+    {"id": 1, "speaker": "SPEAKER_01", "text": "hi"},
+    {"id": 2, "speaker": None, "text": "hmm"},
+]
+STEP3_TEXT = "SPEAKER_00: hello there\nSPEAKER_01: hi\nUNKNOWN: hmm"
 
 
 @pytest.fixture
@@ -42,6 +50,55 @@ def test_canonical_json_is_stable_and_parseable():
     assert json.loads(canonical_json(value)) == value
 
 
+def test_transcript_text_formats_speaker_labels_and_handles_missing_payloads():
+    payload = {"turns": STEP3_TURNS, "note": "final"}
+    assert transcript_text(payload) == STEP3_TEXT
+    assert transcript_text(canonical_json(payload)) == STEP3_TEXT
+    # An integer speaker id is rendered verbatim, as elsewhere in the codebase.
+    assert transcript_text({"turns": [{"speaker": 0, "text": "ok"}]}) == "0: ok"
+    for missing in (None, "", "   ", "not-json", canonical_json({"stage": "step3"}),
+                    canonical_json({"turns": []})):
+        assert transcript_text(missing) is None
+
+
+def test_make_row_derives_text_from_step3_and_keeps_failures_null(provenance):
+    prov = provenance()
+    spec = InputSpec(path="/a.wav")
+    steps = {
+        "step1": canonical_json({"stage": "step1"}),
+        "step2": canonical_json({"stage": "step2"}),
+        "step3": canonical_json({"turns": STEP3_TURNS}),
+    }
+    ok = make_row(spec, "h1", steps, True, None, prov)
+    assert ok["text"] == STEP3_TEXT
+    assert set(ok) == set(COLUMNS)
+
+    # No step3 (or an empty/shapeless one) means no transcript, even on success.
+    for failed_steps in (empty_steps(), {"step1": steps["step1"]},
+                         {"step1": steps["step1"], "step2": steps["step2"]},
+                         {**steps, "step3": None},
+                         {**steps, "step3": canonical_json({"turns": []})},
+                         {**steps, "step3": canonical_json({"stage": "step3"})}):
+        row = make_row(spec, "h1", failed_steps, False, "boom", prov)
+        assert row["text"] is None
+    zero_turns = make_row(spec, "h1", {**steps, "step3": canonical_json({"turns": []})},
+                          True, None, prov)
+    assert zero_turns["text"] is None
+
+
+def test_text_is_not_a_stage_for_staleness(provenance):
+    prov = provenance()
+    steps = {s: canonical_json({"stage": s}) for s in STAGES}
+    steps["step3"] = canonical_json({"turns": STEP3_TURNS})
+    row = make_row(InputSpec(path="/a.wav"), "h1", steps, True, None, prov)
+    assert row["text"] == STEP3_TEXT
+    assert dirty_steps(row, "h1", prov) == []
+
+    changed_text = {**row, "text": "SPEAKER_00: a different transcript"}
+    assert dirty_steps(changed_text, "h1", prov) == []
+    assert "text" not in STAGES
+
+
 def test_success_and_failure_row_shape(tmp_path, provenance):
     audio = tmp_path / "a.wav"
     audio.write_bytes(b"wav-bytes")
@@ -58,6 +115,7 @@ def test_success_and_failure_row_shape(tmp_path, provenance):
     assert ok["local_path"] is None  # local inputs have no download path
     assert ok["hash"] == digest
     assert ok["success"] is True and ok["message"] is None
+    assert ok["text"] is None  # shape-less step3 payloads have no turns
     for stage in STAGES:
         assert json.loads(ok[stage]) == {"stage": stage}
     assert ok["whisper_language"] == "tl"
@@ -72,6 +130,7 @@ def test_success_and_failure_row_shape(tmp_path, provenance):
     assert bad["message"] == "boom"
     assert bad["step1"] == steps["step1"]
     assert bad["step2"] is None and bad["step3"] is None
+    assert bad["text"] is None
 
 
 def test_remote_row_keeps_url_as_key_and_hashes_downloaded_bytes(provenance):

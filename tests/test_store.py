@@ -5,7 +5,13 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from pipeline import store
-from pipeline.common import COLUMNS, InputSpec, build_provenance, make_row
+from pipeline.common import (
+    COLUMNS,
+    InputSpec,
+    build_provenance,
+    canonical_json,
+    make_row,
+)
 
 
 def _row(path, step="{}", success=True, message=None):
@@ -20,6 +26,8 @@ def test_schema_matches_required_columns():
     assert store.PARQUET_PATH == store.Path("transcripts.parquet")
     assert str(store.PARQUET_PATH) == "transcripts.parquet"
     assert store.SCHEMA.field("step1").type == pa.string()
+    assert store.SCHEMA.field("text").type == pa.string()
+    assert store.SCHEMA.names.index("text") == store.SCHEMA.names.index("step3") + 1
     assert store.SCHEMA.field("success").type == pa.bool_()
 
 
@@ -59,4 +67,32 @@ def test_read_rows_tolerates_older_schema_with_missing_columns(tmp_path):
     rows = store.read_rows(path)
     assert rows[0]["path"] == "/old.wav"
     assert rows[0]["step1"] is None
+    assert rows[0]["text"] is None
     assert rows[0]["source_sha256"] is None
+
+
+def test_read_rows_backfills_text_from_legacy_step3_payload(tmp_path):
+    legacy_schema = pa.schema([f for f in store.SCHEMA if f.name != "text"])
+    assert "text" not in legacy_schema.names
+    good_step3 = canonical_json({"turns": [
+        {"speaker": "SPEAKER_00", "text": "hello there"},
+        {"speaker": None, "text": "hmm"},
+    ]})
+    rows = [
+        {"path": "/good.wav", "step3": good_step3, "success": True},
+        {"path": "/zero.wav", "step3": canonical_json({"turns": []}), "success": True},
+        {"path": "/failed.wav", "success": False},
+    ]
+    legacy = tmp_path / "old.parquet"
+    pq.write_table(pa.Table.from_pylist(rows, schema=legacy_schema), legacy)
+
+    read = store.read_rows(legacy)
+    assert read[0]["text"] == "SPEAKER_00: hello there\nUNKNOWN: hmm"
+    assert read[1]["text"] is None  # zero turns: null, not an empty string
+    assert read[2]["text"] is None
+    assert set(read[0]) == set(COLUMNS)
+
+    # The backfilled value survives a rewrite with the current schema.
+    current = tmp_path / "current.parquet"
+    store.write_rows(read, current)
+    assert store.read_rows(current)[0]["text"] == read[0]["text"]

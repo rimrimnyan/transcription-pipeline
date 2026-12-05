@@ -24,9 +24,10 @@ TOKEN_RE = re.compile(r"\b[\w]+(?:['’][\w]+)*\b", re.UNICODE)
 
 LOG = logging.getLogger(__name__)
 
-# Bump SCHEMA_VERSION when the parquet layout or a serialized stage changes.
-# Bump PIPELINE_VERSION when stage logic changes in a way that invalidates
-# previously computed downstream results.
+# Bump SCHEMA_VERSION when the parquet layout or a serialized stage changes in
+# a way that cannot be backfilled on read (additive derived columns such as
+# `text` do not require it). Bump PIPELINE_VERSION when stage logic changes in
+# a way that invalidates previously computed downstream results.
 SCHEMA_VERSION = 1
 PIPELINE_VERSION = 3
 MIN_DURATION = 0.5
@@ -46,7 +47,7 @@ SOURCE_FILES = (
 ROW_KEY = "path"
 STAGES = ("step1", "step2", "step3")
 REQUIRED_COLUMNS = (
-    "path", "local_path", "hash", "step1", "step2", "step3", "success", "message",
+    "path", "local_path", "hash", "step1", "step2", "step3", "text", "success", "message",
 )
 PROVENANCE_COLUMNS = (
     "schema_version",
@@ -212,6 +213,44 @@ class InputSpec:
 def canonical_json(value) -> str:
     """Deterministic JSON string used for the serialized stage columns."""
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def transcript_text(step3: str | dict | None) -> str | None:
+    """Derive the plain-text transcript from a serialized step3 payload.
+
+    Step3 turns carry ``speaker`` (string or null) and ``text``. Each turn
+    becomes one ``"<speaker>: <turn text>"`` line, newline-joined in turn order.
+    Missing, malformed or zero-turn payloads yield ``None`` (not an empty
+    string). This is a pure derivation, never a cached stage: callers recompute
+    it from step3 instead of keying staleness off the result.
+    """
+    if not step3:
+        return None
+    try:
+        payload = json.loads(step3) if isinstance(step3, str) else step3
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    lines = []
+    for turn in payload.get("turns") or []:
+        if not isinstance(turn, dict):
+            continue
+        speaker = turn.get("speaker")
+        label = "UNKNOWN" if speaker is None or speaker == "" else str(speaker)
+        lines.append(f"{label}: {turn.get('text') or ''}")
+    return "\n".join(lines) if lines else None
+
+
+def backfill_text(row: dict) -> dict:
+    """Return ``row`` with ``text`` derived from step3 when the key is absent.
+
+    Used for legacy rows written before ``text`` existed. Rows that already
+    carry the column (including an explicit ``None``) are left untouched.
+    """
+    if "text" in row:
+        return row
+    return {**row, "text": transcript_text(row.get("step3"))}
 
 
 def is_url(text: str) -> bool:
@@ -385,6 +424,93 @@ def is_too_short(path: Path | str, min_duration: float = MIN_DURATION) -> bool:
     return audio_duration(path) < min_duration
 
 
+# Collection-time energy gate. This is deliberately NOT part of stage
+# provenance: it only decides whether a *new* path enters the parquet. Existing
+# rows bypass it, and changing these constants never invalidates a stage.
+GATE_FRAME_SECONDS = 0.025        # 25 ms RMS frames
+GATE_NOISE_PERCENTILE = 10.0      # low percentile = the file's noise floor
+GATE_NOISE_MARGIN_DBFS = 12.0
+GATE_ABSOLUTE_FLOOR_DBFS = -90.0  # below this, a file counts as silent
+GATE_PEAK_HYSTERESIS_DBFS = 1.0   # keep steady signals above their own floor
+
+
+@dataclass(frozen=True)
+class SpeechRatio:
+    """Result of the cheap CPU-only energy gate.
+
+    ``ratio`` is the fraction of short frames whose RMS energy clears
+    ``threshold_dbfs``. The remaining fields make the collection-time decision
+    auditable (logged at INFO when a new item is skipped).
+    """
+
+    ratio: float
+    max_dbfs: float
+    noise_floor_dbfs: float
+    threshold_dbfs: float
+    frames: int
+    active_frames: int
+
+
+def speech_ratio(path: Path | str) -> SpeechRatio:
+    """Estimate the active-speech fraction of a wav with no model or GPU.
+
+    The file is read through ``soundfile`` (int and float WAVs both become
+    floats), mixed down to mono with per-sample RMS so out-of-phase channels do
+    not cancel, and split into ~25 ms frames. A frame is active when its RMS
+    in dBFS exceeds ``max(GATE_ABSOLUTE_FLOOR_DBFS, noise_floor + margin)``,
+    where the noise floor is a low percentile of the frame energies. A constant
+    signal (steady tone/noise) gets a 1 dB margin below its own peak so it is
+    not mistaken for silence; genuinely silent/empty files score 0.
+
+    Raises ``ValueError`` with a clear message when the audio is unreadable, so
+    the caller can warn and proceed instead of silently dropping the item.
+    """
+    import numpy as np  # lazy: keep the pure helpers import-light
+    import soundfile as sf
+
+    try:
+        samples, samplerate = sf.read(str(path), dtype="float64", always_2d=True)
+    except Exception as exc:
+        raise ValueError(f"Cannot read audio for speech ratio: {exc}") from exc
+    if samplerate <= 0:
+        raise ValueError(f"Invalid sample rate in {path}")
+
+    # Non-finite samples (possible in float WAVs) must not poison the RMS.
+    samples = np.nan_to_num(samples, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    mono = np.sqrt(np.mean(samples * samples, axis=1))
+    if mono.size == 0:  # zero-length wav: nothing to measure
+        return SpeechRatio(0.0, GATE_ABSOLUTE_FLOOR_DBFS, GATE_ABSOLUTE_FLOOR_DBFS,
+                           GATE_ABSOLUTE_FLOOR_DBFS, 0, 0)
+
+    frame_len = max(1, round(samplerate * GATE_FRAME_SECONDS))
+    n_frames = mono.size // frame_len
+    if n_frames == 0:  # shorter than one frame: use the whole clip as one frame
+        frames = mono.reshape(1, -1)
+    else:
+        frames = mono[:n_frames * frame_len].reshape(n_frames, frame_len)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    # Clamp the dBFS scale so digital silence is finite and deterministic.
+    amplitude_floor = 10.0 ** (GATE_ABSOLUTE_FLOOR_DBFS / 20.0)
+    dbfs = 20.0 * np.log10(np.maximum(rms, amplitude_floor))
+    max_dbfs = float(dbfs.max())
+    noise_floor_dbfs = float(np.percentile(dbfs, GATE_NOISE_PERCENTILE))
+    threshold_dbfs = max(GATE_ABSOLUTE_FLOOR_DBFS,
+                         noise_floor_dbfs + GATE_NOISE_MARGIN_DBFS)
+    if max_dbfs > GATE_ABSOLUTE_FLOOR_DBFS and threshold_dbfs >= max_dbfs:
+        # A steady tone has no quiet frames to calibrate against; keep it active.
+        threshold_dbfs = max_dbfs - GATE_PEAK_HYSTERESIS_DBFS
+    active = dbfs >= threshold_dbfs
+    active_frames = int(np.count_nonzero(active))
+    return SpeechRatio(
+        ratio=active_frames / active.size,
+        max_dbfs=max_dbfs,
+        noise_floor_dbfs=noise_floor_dbfs,
+        threshold_dbfs=threshold_dbfs,
+        frames=int(active.size),
+        active_frames=active_frames,
+    )
+
+
 def source_hashes(source_dir: Path | str | None = None) -> dict[str, str]:
     """Hash the pipeline source files, mirroring the old manifest semantics."""
     directory = Path(source_dir) if source_dir is not None else SOURCE_DIR
@@ -431,6 +557,9 @@ def make_row(
     }
     for stage in STAGES:
         row[stage] = steps.get(stage)
+    # Derived from step3 only: null until step3 produces a valid payload, so
+    # failure rows and interim (pre-step3) rows never carry a transcript.
+    row["text"] = transcript_text(steps.get("step3"))
     for column in PROVENANCE_COLUMNS:
         row[column] = provenance.get(column)
     return {column: row.get(column) for column in COLUMNS}
@@ -448,7 +577,7 @@ def merge_rows(existing, incoming) -> list[dict]:
         key = row.get(ROW_KEY)
         if key is None:
             raise ValueError(f"Row is missing the upsert key {ROW_KEY!r}: {row!r}")
-        merged[key] = row
+        merged[key] = backfill_text(row)
 
     seen_incoming: set[str] = set()
     for row in incoming:
@@ -458,7 +587,7 @@ def merge_rows(existing, incoming) -> list[dict]:
         if key in seen_incoming:
             LOG.warning("Duplicate row for %s; keeping the last one", key)
         seen_incoming.add(key)
-        merged[key] = row
+        merged[key] = backfill_text(row)
     return list(merged.values())
 
 

@@ -5,11 +5,24 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+import soundfile as sf
 from typer.testing import CliRunner
 
 from pipeline import main, store
-from pipeline.common import file_hash
+from pipeline.common import (
+    NEMOTRON_MODEL,
+    QWEN_MODEL,
+    STAGES,
+    InputSpec,
+    build_provenance,
+    canonical_json,
+    file_hash,
+    make_row,
+)
 
 
 @pytest.fixture
@@ -235,6 +248,149 @@ def test_min_duration_option_can_include_short_wav(cli_env):
     assert len(store.read_rows()) == 1
 
 
+def _write_tone(path, seconds=1.0, amplitude=0.5, rate=16000):
+    """Write a real, non-silent wav (the shared wav_file fixture is silence)."""
+    t = np.arange(int(seconds * rate)) / rate
+    samples = (amplitude * np.sin(2 * np.pi * 440.0 * t)).astype("float32")
+    sf.write(str(path), samples, rate, subtype="FLOAT")
+    return path
+
+
+def test_min_speech_ratio_skips_silent_without_row_and_keeps_loud(cli_env):
+    env = cli_env
+    silent = env.long_wav  # fixture wavs are digital silence
+    loud = _write_tone(env.cwd / "loud.wav")
+
+    result = env.runner.invoke(main.app, [
+        "--log-level", "INFO", "run", str(silent), str(loud),
+        "--min-speech-ratio", "0.1",
+    ])
+    assert result.exit_code == 0, result.output
+
+    rows = {r["path"]: r for r in store.read_rows()}
+    assert set(rows) == {str(loud.resolve())}
+    assert rows[str(loud.resolve())]["success"] is True
+    assert [stage for stage, _ in env.calls] == ["step1", "step2", "step3"]
+    assert all(str(silent.resolve()) not in keys for _, keys in env.calls)
+    # Skips are INFO logs, not failure rows, and name the threshold.
+    assert "speech ratio" in result.output.lower()
+    assert "--min-speech-ratio" in result.output
+    assert "no parquet row" in result.output
+
+
+def test_min_speech_ratio_zero_disables_gate(cli_env):
+    env = cli_env
+    result = env.runner.invoke(main.app, [
+        "run", str(env.long_wav), "--min-speech-ratio", "0.0",
+    ])
+    assert result.exit_code == 0, result.output
+    rows = store.read_rows()
+    assert len(rows) == 1
+    assert rows[0]["path"] == str(env.long_wav.resolve())
+    assert rows[0]["success"] is True
+
+
+@pytest.mark.parametrize("value", ["-0.01", "1.01"])
+def test_min_speech_ratio_validates_range(cli_env, value):
+    result = cli_env.runner.invoke(main.app, [
+        "run", str(cli_env.long_wav), "--min-speech-ratio", value,
+    ])
+    assert result.exit_code != 0
+
+
+def test_speech_ratio_measurement_error_warns_and_proceeds(cli_env, monkeypatch):
+    env = cli_env
+
+    def broken(_audio):
+        raise ValueError("Cannot read audio for speech ratio: boom")
+
+    monkeypatch.setattr(main, "speech_ratio", broken)
+    result = env.runner.invoke(main.app, [
+        "run", str(env.long_wav), "--min-speech-ratio", "0.9",
+    ])
+    assert result.exit_code == 0, result.output
+    rows = store.read_rows()
+    assert len(rows) == 1
+    assert rows[0]["success"] is True  # warning, not a skip or a failure
+    assert "proceeding without the gate" in result.output
+
+
+def _seed_row(audio, key=None, steps=None, success=True, message=None):
+    key = key or str(Path(audio).resolve())
+    steps = steps or {s: canonical_json({"stage": s}) for s in STAGES}
+    row = make_row(
+        InputSpec(path=key), file_hash(audio), steps, success, message,
+        build_provenance("tl", NEMOTRON_MODEL, QWEN_MODEL),
+    )
+    store.write_rows([row])
+    return key
+
+
+def test_existing_row_bypasses_speech_gate(cli_env):
+    env = cli_env
+    key = _seed_row(env.long_wav)  # fully cached, digital-silent file
+    result = env.runner.invoke(main.app, [
+        "--log-level", "INFO", "run", str(env.long_wav),
+        "--min-speech-ratio", "0.9",
+    ])
+    assert result.exit_code == 0, result.output
+    assert env.calls == []  # cached row reused, no stage work
+    rows = {r["path"]: r for r in store.read_rows()}
+    assert rows[key]["success"] is True
+    assert all(rows[key][s] == canonical_json({"stage": s}) for s in STAGES)
+    assert "speech ratio" not in result.output.lower()
+
+
+def test_existing_row_bypasses_duration_check_too(cli_env, wav_file):
+    env = cli_env
+    short = wav_file("cached-short.wav", 0.1)  # would fail --min-duration
+    key = _seed_row(short)
+    result = env.runner.invoke(main.app, [
+        "run", str(short), "--min-speech-ratio", "1.0",
+    ])
+    assert result.exit_code == 0, result.output
+    assert env.calls == []
+    rows = {r["path"]: r for r in store.read_rows()}
+    assert rows[key]["success"] is True
+
+
+def test_existing_failed_row_not_dropped_by_new_gate(cli_env):
+    env = cli_env
+    key = _seed_row(
+        env.long_wav,
+        steps={"step1": canonical_json({"stage": "step1"}), "step2": None, "step3": None},
+        success=False,
+        message="old step2 failure",
+    )
+    result = env.runner.invoke(main.app, [
+        "run", str(env.long_wav), "--min-speech-ratio", "0.9",
+    ])
+    assert result.exit_code == 0, result.output
+    rows = {r["path"]: r for r in store.read_rows()}
+    assert key in rows
+    assert rows[key]["success"] is True  # normal stages resumed, not a gate skip
+    assert rows[key]["message"] is None
+    assert json.loads(rows[key]["step1"]) == {"stage": "step1"}
+    assert [stage for stage, _ in env.calls] == ["step2", "step3"]
+
+
+def test_existing_row_with_missing_audio_is_preserved(cli_env, monkeypatch):
+    env = cli_env
+    url = "https://youtu.be/abc123XYZ09"
+    missing = env.cwd / "downloads" / "gone.wav"
+    key = _seed_row(env.long_wav, key=url)  # cached row for the URL
+    monkeypatch.setattr(main, "download_audio", lambda _url, _dir: missing)
+
+    result = env.runner.invoke(main.app, [
+        "run", url, "--min-speech-ratio", "0.9",
+    ])
+    assert result.exit_code == 0, result.output
+    assert env.calls == []
+    rows = {r["path"]: r for r in store.read_rows()}
+    assert key in rows and rows[key]["success"] is True
+    assert "Audio file missing for cached row" in result.output
+
+
 def test_serve_and_install_still_dispatch_helper_scripts(monkeypatch):
     called: list[str] = []
     monkeypatch.setattr(main, "_run_script", lambda name, env=None: called.append(name))
@@ -370,3 +526,61 @@ def test_rerun_after_step2_failure_skips_cached_step1(cli_env, monkeypatch):
     assert rows2[long_key]["success"] is True
     assert all(json.loads(rows2[long_key][s]) == {"stage": s} for s in ("step1", "step2", "step3"))
     assert rows2[remote_key]["success"] is True
+
+
+def test_step3_text_written_on_success_and_null_on_failure(cli_env, monkeypatch):
+    env = cli_env
+    long_key = str(env.long_wav.resolve())
+    remote_key = "https://youtu.be/abc123XYZ09"
+    final = {"turns": [
+        {"speaker": "SPEAKER_00", "text": "hello there"},
+        {"speaker": "SPEAKER_01", "text": "hi"},
+        {"speaker": None, "text": "hmm"},
+    ]}
+
+    def batch(stage, manifest_items, env=None, language="tl", model=None, batch_size=32, **kwargs):
+        outcomes = {}
+        for item in manifest_items:
+            if stage == "step3" and item["key"] == long_key:
+                outcomes[item["key"]] = (False, "qwen boom")
+                continue
+            payload = final if stage == "step3" else {"stage": stage}
+            Path(item["output"]).write_text(json.dumps(payload), encoding="utf-8")
+            outcomes[item["key"]] = (True, None)
+        return outcomes
+
+    monkeypatch.setattr(main, "_run_batch_stage", batch)
+    result = env.runner.invoke(main.app, ["run", str(env.long_wav), str(env.listing)])
+    assert result.exit_code == 0, result.output
+
+    rows = {r["path"]: r for r in store.read_rows()}
+    assert rows[remote_key]["success"] is True
+    assert rows[remote_key]["text"] == "SPEAKER_00: hello there\nSPEAKER_01: hi\nUNKNOWN: hmm"
+    assert rows[long_key]["success"] is False
+    assert rows[long_key]["step3"] is None
+    assert rows[long_key]["text"] is None
+
+
+def test_legacy_parquet_text_backfilled_without_rerunning_stages(cli_env, monkeypatch):
+    env = cli_env
+    key = str(env.long_wav.resolve())
+    steps = {s: canonical_json({"stage": s}) for s in STAGES}
+    steps["step3"] = canonical_json({"turns": [
+        {"speaker": "SPEAKER_00", "text": "hello there"},
+    ]})
+    old_row = make_row(
+        InputSpec(path=key), file_hash(env.long_wav), steps, True, None,
+        build_provenance("tl", NEMOTRON_MODEL, QWEN_MODEL),
+    )
+    old_row.pop("text")  # parquet written before the column existed
+    legacy_schema = pa.schema([f for f in store.SCHEMA if f.name != "text"])
+    pq.write_table(pa.Table.from_pylist([old_row], schema=legacy_schema), store.PARQUET_PATH)
+
+    # No stage is dirty, so a rerun must reuse the cached row and touch no model.
+    result = env.runner.invoke(main.app, ["run", str(env.long_wav)])
+    assert result.exit_code == 0, result.output
+    assert env.calls == []
+
+    rows = {r["path"]: r for r in store.read_rows()}
+    assert rows[key]["success"] is True
+    assert rows[key]["text"] == "SPEAKER_00: hello there"

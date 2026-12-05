@@ -17,10 +17,12 @@ in **one Parquet file** so reruns skip work whose inputs have not changed.
 
 `pipeline/main.py` runs in two phases. First it **collects** every item (expand
 inputs, download remote audio, dedupe, hash, skip too-short files with an INFO
-log and no row, verify each candidate with audio validation; no model is loaded
-here). Validation failures become `success=false` rows and are excluded from
-processing. Then it processes the collected items in **stage-major order across
-the whole collected set**:
+log and no row, optionally apply the speech-ratio gate, and verify each new
+candidate with audio validation; no model is loaded here). Paths that already
+have a parquet row skip these collection-time checks entirely. Validation
+failures become `success=false` rows and are excluded from processing. Then it
+processes the collected items in **stage-major order across the whole collected
+set**:
 
 - load the step1 model **once**, run step1 over **all** items, exit/unload;
 - only after step1 is finished, load the step2 model **once** and run step2
@@ -63,6 +65,7 @@ or `manifest.json` files are produced.
 | `step1` | string | Whisper result as a canonical JSON string (`null` if not reached). |
 | `step2` | string | Nemotron result (transcript, CTC, turns) as a canonical JSON string. |
 | `step3` | string | Qwen result (final turns and review flags) as a canonical JSON string. |
+| `text` | string | Final reconciled transcript from `step3`: one `"<speaker>: <turn text>"` line per turn, newline-joined; `null` when there is no valid step3 payload/turns. |
 | `success` | bool | Whether all three stages completed for this item. |
 | `message` | string | Error message when `success` is false, otherwise `null`. |
 | `schema_version` | int | Parquet/serialized-stage schema version; a change forces a rerun. |
@@ -71,6 +74,13 @@ or `manifest.json` files are produced.
 | `qwen_model` | string | Resolved Qwen model path. |
 | `pipeline_version` | int | Stage-logic version; a change invalidates cached results. |
 | `source_sha256` | string | Canonical JSON map of pipeline source-file hashes (manifest semantics). |
+
+`text` is derived from the `step3` payload (never cached as a stage): the speaker
+label is the turn's `speaker` value, or `UNKNOWN` when it is null, followed by
+`: ` and the turn text. Rows that fail at or before step3 have `text = null`.
+When an older parquet file without the column is read, `text` is backfilled from
+its existing step3 payload, so no audio or model result needs to be recomputed
+and the version columns are unchanged.
 
 Stage payloads stay JSON strings so the parquet schema stays stable while stage
 schemas evolve. The provenance columns are stored per row. Caching is per-stage
@@ -140,6 +150,32 @@ or force regeneration with `--force`:
 
 ```bash
 uv run transcript run recordings/ --min-duration 1.0 --force
+```
+
+`--min-speech-ratio` (float in 0..1, default `0.0` = disabled) adds a cheap,
+CPU-only **collection-time** energy gate for new files: `pipeline/common.py`
+reads the WAV with `soundfile`, mixes channels down to mono, measures short
+25 ms frame RMS values in dBFS, and counts frames above
+`max(-90 dBFS, noise_floor + 12 dB)` (the noise floor is the 10th percentile;
+a steady tone gets a 1 dB margin below its peak). If the resulting active-frame
+fraction is below the option, the item is skipped with an INFO log showing the
+path, measured ratio, threshold, peak and noise floor — **no parquet row** is
+written and it is not marked as a failure. A file whose ratio cannot be
+measured (e.g. unreadable audio) logs a warning and proceeds through normal
+validation instead of being dropped. No models or new packages are involved.
+
+The gate is a collection-time-only concern and is **not** part of stage
+provenance or cache staleness. If a normalized `path` is already in the current
+parquet, collection-time checks (duration, validation, and the speech gate) are
+bypassed for it: enabling or tightening `--min-speech-ratio` can never skip,
+remove, or fail an already-collected row, even if the file is now silent,
+short, unreadable or missing. Its existing row is reused and the normal
+per-stage dirty/staleness logic decides whether any stage reruns (audio bytes
+are still hashed when the file is readable, so real audio changes still
+invalidate stages; a missing file reuses the stored hash).
+
+```bash
+uv run transcript run recordings/ --min-speech-ratio 0.1
 ```
 
 Items are processed in stage-major order with **one model load per stage**.

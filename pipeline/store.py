@@ -14,9 +14,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 try:
-    from .common import COLUMNS
+    from .common import COLUMNS, transcript_text
 except ImportError:  # direct execution: python pipeline/main.py
-    from common import COLUMNS
+    from common import COLUMNS, transcript_text
 
 PARQUET_PATH = Path("transcripts.parquet")
 
@@ -29,6 +29,7 @@ SCHEMA = pa.schema([
     ("step1", pa.string()),
     ("step2", pa.string()),
     ("step3", pa.string()),
+    ("text", pa.string()),
     ("success", pa.bool_()),
     ("message", pa.string()),
     ("schema_version", pa.int32()),
@@ -49,10 +50,20 @@ def read_rows(path: Path | str = PARQUET_PATH) -> list[dict]:
     if not parquet.is_file():
         return []
     table = pq.read_table(parquet)
+    # Old files have no `text` column. Derive it from their step3 payload before
+    # filling missing columns with nulls, so no stage needs to be rerun.
+    legacy_text = None
+    if "text" not in table.column_names:
+        payloads = (table.column("step3").to_pylist()
+                    if "step3" in table.column_names else [None] * table.num_rows)
+        legacy_text = [transcript_text(payload) for payload in payloads]
     for name in SCHEMA.names:
         if name not in table.column_names:
             field = SCHEMA.field(name)
-            table = table.append_column(field, pa.nulls(table.num_rows, type=field.type))
+            values = (pa.array(legacy_text, type=field.type)
+                      if name == "text" and legacy_text is not None
+                      else pa.nulls(table.num_rows, type=field.type))
+            table = table.append_column(field, values)
     return table.select(SCHEMA.names).to_pylist()
 
 
