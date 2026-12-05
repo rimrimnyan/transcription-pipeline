@@ -43,8 +43,10 @@ SOURCE_FILES = (
     "qwen_worker.py",
 )
 
-# The upsert key.  `hash` is only a staleness column, never part of identity.
-ROW_KEY = "path"
+# Dedupe is content-keyed: `hash` (SHA-256 of the audio bytes) is the primary
+# identity and `path` is the mutable location/fallback key. Identical bytes
+# anywhere share one row; a rename/move rewrites that row's path in place.
+PATH_KEY = "path"
 STAGES = ("step1", "step2", "step3")
 REQUIRED_COLUMNS = (
     "path", "local_path", "hash", "step1", "step2", "step3", "text", "success", "message",
@@ -200,9 +202,12 @@ def text_render(turns):
 class InputSpec:
     """One unit of work after expanding CLI inputs.
 
-    ``path`` is the parquet upsert key: an absolute-resolved local path, or a
-    verbatim remote URL.  ``local_path`` is only set for remote inputs, where it
-    names the downloaded audio; it is filled in by the download step.
+    ``path`` is the input's normalized location: an absolute-resolved local
+    path, or a verbatim remote URL. Rows are keyed by audio content first
+    (``hash``) and by ``path`` second; a moved input relocates its existing row
+    rather than creating a new one. ``local_path`` is only set for remote
+    inputs, where it names the downloaded audio; it is filled in by the
+    download step and follows any later path rewrite.
     """
 
     path: str
@@ -565,30 +570,154 @@ def make_row(
     return {column: row.get(column) for column in COLUMNS}
 
 
-def merge_rows(existing, incoming) -> list[dict]:
-    """Upsert ``incoming`` into ``existing`` by ``path``; last row wins.
+def _row_hash(row: dict) -> str | None:
+    """Content key of a row; None when hashing failed before the row was made."""
+    digest = row.get("hash")
+    return digest if digest else None
 
-    Existing row order is preserved and new keys are appended.  An incoming row
-    replacing an existing row is a routine cache hit, so only duplicates within
-    the incoming batch are warned about.
+
+def row_index(rows) -> tuple[dict[str, dict], dict[str, dict]]:
+    """Build ``(by_hash, by_path)`` lookups with last-wins ordering.
+
+    Both maps point at the same row objects. Callers that change a row's
+    ``path``/``hash`` must rebuild them; ``merge_rows`` does that internally.
     """
-    merged: dict[str, dict] = {}
-    for row in existing:
-        key = row.get(ROW_KEY)
+    by_hash: dict[str, dict] = {}
+    by_path: dict[str, dict] = {}
+    for row in rows:
+        key = row.get(PATH_KEY)
         if key is None:
-            raise ValueError(f"Row is missing the upsert key {ROW_KEY!r}: {row!r}")
-        merged[key] = backfill_text(row)
+            raise ValueError(f"Row is missing the path key {PATH_KEY!r}: {row!r}")
+        by_path[key] = row
+        digest = _row_hash(row)
+        if digest:
+            by_hash[digest] = row
+    return by_hash, by_path
 
-    seen_incoming: set[str] = set()
-    for row in incoming:
-        key = row.get(ROW_KEY)
+
+def relocate_row(row: dict, spec: InputSpec) -> dict:
+    """Copy ``row`` with ``path``/``local_path`` pointing at ``spec``.
+
+    Stage payloads, ``text``, provenance and status are untouched: a rename is
+    a cache hit, not a reason to recompute. Local inputs get ``local_path=None``;
+    remote inputs get the current download path.
+    """
+    moved = dict(row)
+    moved[PATH_KEY] = spec.path
+    moved["local_path"] = spec.local_path if spec.is_remote else None
+    return moved
+
+
+def merge_rows(existing, incoming) -> list[dict]:
+    """Content-keyed upsert of ``incoming`` into ``existing``; last row wins.
+
+    Lookup order: first ``hash`` (identical bytes anywhere are one row — when
+    the path differs the row is moved in place and stage keys present in the
+    incoming row replace the cached ones); then ``path`` (same path, different
+    bytes updates that row, whose stages go stale via the hash check in
+    ``dirty_steps``); otherwise append a new row.
+
+    A moved row owns its new path even if a different row occupied it: that
+    occupant is dropped, leaving exactly one row per path and per content.
+    In-batch duplicates collapse the same way (last path wins). Existing row
+    order is preserved and genuinely new rows are appended in input order.
+    Positions are tracked by identity so repeated upserts stay O(n), not O(n²).
+    """
+    rows: list[dict | None] = []  # None marks a dropped slot; positions stay stable
+    by_hash: dict[str, dict] = {}
+    by_path: dict[str, dict] = {}
+    positions: dict[int, int] = {}  # id(row) -> slot in `rows`
+
+    def remember(row: dict, position: int) -> None:
+        positions[id(row)] = position
+        by_path[row[PATH_KEY]] = row
+        digest = _row_hash(row)
+        if digest:
+            by_hash[digest] = row
+
+    def forget(row: dict) -> None:
+        if by_path.get(row[PATH_KEY]) is row:
+            del by_path[row[PATH_KEY]]
+        digest = _row_hash(row)
+        if digest and by_hash.get(digest) is row:
+            del by_hash[digest]
+        positions.pop(id(row), None)
+
+    def append(row: dict) -> None:
+        rows.append(row)
+        remember(row, len(rows) - 1)
+
+    def replace(target: dict, new_row: dict) -> None:
+        position = positions[id(target)]
+        forget(target)
+        rows[position] = new_row
+        remember(new_row, position)
+
+    def drop(row: dict) -> None:
+        rows[positions[id(row)]] = None
+        forget(row)
+
+    def moved_row(target: dict, row: dict) -> dict:
+        """Retarget a hash-matched row: only stage keys present in ``row`` win.
+
+        An explicit ``None`` (e.g. an interim row from an interrupted rerun)
+        clears the cached payload instead of resurrecting stale stage bytes;
+        an absent key falls back to the target's cached payload. ``text`` is
+        re-derived from the resulting step3 so clearing step3 clears the
+        transcript too.
+        """
+        moved = dict(target)
+        moved[PATH_KEY] = row[PATH_KEY]
+        moved["local_path"] = row.get("local_path")
+        for stage in STAGES:
+            if stage in row:
+                moved[stage] = row[stage]
+        for column in ("success", "message") + PROVENANCE_COLUMNS:
+            if column in row:
+                moved[column] = row[column]
+        moved["text"] = transcript_text(moved.get("step3"))
+        return moved
+
+    def upsert(row: dict) -> None:
+        key = row.get(PATH_KEY)
         if key is None:
-            raise ValueError(f"Row is missing the upsert key {ROW_KEY!r}: {row!r}")
-        if key in seen_incoming:
+            raise ValueError(f"Row is missing the path key {PATH_KEY!r}: {row!r}")
+        row = backfill_text(row)
+        digest = _row_hash(row)
+        target = by_hash.get(digest) if digest else None
+        by_hash_match = target is not None
+        if target is None:
+            target = by_path.get(key)
+        if target is None:
+            append(row)
+            return
+        relocated = by_hash_match and target[PATH_KEY] != key
+        new_row = moved_row(target, row) if relocated else row
+        # The incoming row owns this path; an unrelated occupant is dropped.
+        occupant = by_path.get(key)
+        if occupant is not None and occupant is not target:
+            LOG.warning("Dropping row for %s (hash %s); path taken by hash %s",
+                        occupant[PATH_KEY], _row_hash(occupant), digest)
+            drop(occupant)
+        replace(target, new_row)
+
+    for row in existing:
+        upsert(row)
+
+    seen_paths: set[str] = set()
+    seen_hashes: set[str] = set()
+    for row in incoming:
+        key = row.get(PATH_KEY)
+        digest = _row_hash(row)
+        if key in seen_paths:
             LOG.warning("Duplicate row for %s; keeping the last one", key)
-        seen_incoming.add(key)
-        merged[key] = backfill_text(row)
-    return list(merged.values())
+        elif digest and digest in seen_hashes:
+            LOG.warning("Duplicate audio hash for %s; keeping the last path", key)
+        seen_paths.add(key)
+        if digest:
+            seen_hashes.add(digest)
+        upsert(row)
+    return [row for row in rows if row is not None]
 
 
 def dirty_steps(

@@ -21,6 +21,7 @@ from pipeline.common import (
     is_stale,
     make_row,
     merge_rows,
+    relocate_row,
     transcript_text,
 )
 
@@ -162,6 +163,159 @@ def test_merge_does_not_warn_on_routine_cache_hit_upsert(caplog):
         merged = merge_rows(existing, incoming)
     assert len(merged) == 1
     assert "Duplicate row" not in caplog.text
+
+
+def _cached_row(provenance, path="/a.wav", digest="h1", local_path=None, remote=False):
+    """A fully populated, clean row; pass the provenance() fixture result."""
+    steps = {
+        "step1": canonical_json({"stage": "step1", "path": path}),
+        "step2": canonical_json({"stage": "step2", "path": path}),
+        "step3": canonical_json({"turns": STEP3_TURNS}),
+    }
+    spec = InputSpec(path=path, local_path=local_path, is_remote=remote)
+    return make_row(spec, digest, steps, True, None, provenance)
+
+
+def test_merge_is_content_keyed_and_rewrites_path_on_rename(provenance):
+    prov = provenance()
+    old = _cached_row(prov)
+    incoming = relocate_row(old, InputSpec(path="/b.wav"))
+
+    merged = merge_rows([old], [incoming])
+
+    assert len(merged) == 1
+    assert merged[0]["path"] == "/b.wav"
+    assert merged[0]["local_path"] is None
+    for field in ("step1", "step2", "step3", "text", "success", "message", "hash"):
+        assert merged[0][field] == old[field]
+    for column in PROVENANCE_COLUMNS:
+        assert merged[0][column] == old[column]
+    # A path move alone is still a clean cache hit (no stage is dirty).
+    assert dirty_steps(merged[0], "h1", prov) == []
+
+
+def test_merge_keeps_cached_payloads_for_bare_incoming_row(provenance):
+    old = _cached_row(provenance())
+    merged = merge_rows([old], [{"path": "/b.wav", "local_path": None, "hash": "h1"}])
+
+    assert len(merged) == 1
+    assert merged[0]["path"] == "/b.wav"
+    assert merged[0]["step1"] == old["step1"]
+    assert merged[0]["step2"] == old["step2"]
+    assert merged[0]["step3"] == old["step3"]
+    assert merged[0]["text"] == STEP3_TEXT
+    assert merged[0]["whisper_language"] == old["whisper_language"]
+
+
+def test_merge_explicit_none_stage_clears_cached_payload_on_rename(provenance):
+    prov = provenance()
+    old = _cached_row(prov)
+    incoming = relocate_row(old, InputSpec(path="/b.wav"))
+    # Interim row from an interrupted rerun: no stage payload is available yet.
+    for stage in STAGES:
+        incoming[stage] = None
+    incoming["text"] = "STALE"  # must not survive clearing step3
+
+    merged = merge_rows([old], [incoming])
+
+    assert len(merged) == 1
+    assert merged[0]["path"] == "/b.wav"
+    assert all(merged[0][stage] is None for stage in STAGES)
+    assert merged[0]["text"] is None
+    assert dirty_steps(merged[0], "h1", prov) == list(STAGES)
+
+
+def test_merge_none_hash_rows_only_match_by_path():
+    first = {"path": "/a.wav", "hash": None, "step1": "first"}
+    second = {"path": "/b.wav", "hash": None, "step1": "second"}
+    empty_hash = {"path": "/c.wav", "hash": "", "step1": "third"}
+
+    merged = merge_rows([first, second], [empty_hash])
+    assert [row["path"] for row in merged] == ["/a.wav", "/b.wav", "/c.wav"]
+    assert [row["step1"] for row in merged] == ["first", "second", "third"]
+
+    # A row without a hash still upserts by path, last one winning.
+    updated = {"path": "/a.wav", "hash": None, "step1": "updated"}
+    merged = merge_rows([first], [updated])
+    assert len(merged) == 1
+    assert merged[0]["step1"] == "updated"
+
+
+def test_merge_in_batch_identical_bytes_collapse_to_last_path(provenance, caplog):
+    prov = provenance()
+    incoming = []
+    for index, path in enumerate(("/a.wav", "/b.wav", "/c.wav")):
+        row = _cached_row(prov, path=path, digest="h1")
+        row["step1"] = canonical_json({"path": path, "index": index})
+        incoming.append(row)
+
+    with caplog.at_level(logging.WARNING):
+        merged = merge_rows([], incoming)
+
+    assert len(merged) == 1
+    assert merged[0]["path"] == "/c.wav"
+    assert json.loads(merged[0]["step1"]) == {"path": "/c.wav", "index": 2}
+    assert "Duplicate audio hash" in caplog.text
+
+
+def test_merge_same_path_changed_bytes_updates_in_place(provenance):
+    prov = provenance()
+    old = _cached_row(prov, path="/a.wav", digest="h1")
+    other = _cached_row(prov, path="/other.wav", digest="h3")
+    updated = _cached_row(prov, path="/a.wav", digest="h2")
+
+    merged = merge_rows([old, other], [updated])
+
+    assert [row["path"] for row in merged] == ["/a.wav", "/other.wav"]
+    assert merged[0]["hash"] == "h2"
+    assert merged[0]["step1"] == updated["step1"]
+    assert dirty_steps(merged[0], "h2", prov) == []  # content change is the only signal
+
+
+def test_merge_hash_match_takes_colliding_path_and_drops_occupant(provenance, caplog):
+    prov = provenance()
+    moved = _cached_row(prov, path="/a.wav", digest="h1")
+    occupant = _cached_row(prov, path="/c.wav", digest="h2")
+
+    with caplog.at_level(logging.WARNING):
+        merged = merge_rows([moved, occupant],
+                            [relocate_row(moved, InputSpec(path="/c.wav"))])
+
+    assert "Dropping row for /c.wav (hash h2)" in caplog.text
+    assert len(merged) == 1
+    assert merged[0]["path"] == "/c.wav"
+    assert merged[0]["hash"] == "h1"
+    assert merged[0]["step1"] == moved["step1"]
+    assert merged[0]["text"] == moved["text"]
+
+
+def test_merge_local_path_follows_rewrite_for_local_and_url(provenance):
+    prov = provenance()
+    url = "https://youtu.be/abc123XYZ09"
+    downloaded = "/downloads/abc123XYZ09.wav"
+
+    # A downloaded row moved onto a local path loses the stale download path.
+    remote_row = _cached_row(prov, path=url, digest="h1", local_path=downloaded, remote=True)
+    merged = merge_rows([remote_row], [relocate_row(remote_row, InputSpec(path="/local.wav"))])
+    assert len(merged) == 1
+    assert merged[0]["path"] == "/local.wav"
+    assert merged[0]["local_path"] is None
+
+    # A local row moved onto a URL stores that URL's current download path.
+    local_row = _cached_row(prov, path="/old.wav", digest="h2")
+    url_spec = InputSpec(path=url, local_path=downloaded, is_remote=True)
+    merged = merge_rows([local_row], [relocate_row(local_row, url_spec)])
+    assert len(merged) == 1
+    assert merged[0]["path"] == url
+    assert merged[0]["local_path"] == downloaded
+
+
+def test_merge_relocated_legacy_row_still_backfills_text(provenance):
+    old = _cached_row(provenance())
+    old.pop("text")  # parquet written before the column existed
+    merged = merge_rows([old], [relocate_row(old, InputSpec(path="/b.wav"))])
+    assert merged[0]["path"] == "/b.wav"
+    assert merged[0]["text"] == STEP3_TEXT
 
 
 def test_staleness_tracks_hash_provenance_force_and_partial_results(provenance):

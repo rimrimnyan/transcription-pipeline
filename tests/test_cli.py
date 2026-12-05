@@ -33,7 +33,9 @@ def cli_env(tmp_path, monkeypatch, wav_file):
     listing = tmp_path / "list.txt"
     listing.write_text("# links\nhttps://youtu.be/abc123XYZ09\n", encoding="utf-8")
     downloads = tmp_path / "downloads"
-    remote_wav = wav_file("downloads/abc123XYZ09.wav", 1.0)
+    # Distinct bytes from long.wav: content-keyed dedupe would otherwise
+    # collapse these two inputs into a single row.
+    remote_wav = wav_file("downloads/abc123XYZ09.wav", 0.9)
     monkeypatch.setattr(main, "DOWNLOADS_DIR", downloads)
     monkeypatch.setattr(main, "download_audio", lambda url, directory: remote_wav)
     monkeypatch.setattr(main, "_validate_audio", lambda audio: SimpleNamespace(duration=1.0))
@@ -158,7 +160,7 @@ def test_batch_size_chunks_items_into_separate_model_loads(cli_env):
 
 def test_default_batch_size_chunks_at_32(cli_env, wav_file):
     env = cli_env
-    wavs = [wav_file(f"many/{i:03d}.wav", 1.0) for i in range(33)]
+    wavs = [wav_file(f"many/{i:03d}.wav", 1.0 + i * 0.01) for i in range(33)]
 
     result = env.runner.invoke(main.app, ["run"] + [str(w) for w in wavs])
     assert result.exit_code == 0, result.output
@@ -226,7 +228,7 @@ def test_validation_failure_becomes_failed_row_without_processing(cli_env, monke
 def test_run_txt_listing_with_directory_expands(cli_env, wav_file):
     env = cli_env
     first = wav_file("clips/a.wav", 1.0)
-    second = wav_file("clips/nested/b.wav", 1.0)
+    second = wav_file("clips/nested/b.wav", 0.9)  # distinct bytes
     listing = env.cwd / "dirlist.txt"
     listing.write_text(f"{env.cwd / 'clips'}\n", encoding="utf-8")
 
@@ -407,7 +409,7 @@ def test_stage_subprocess_crash_preserves_partial_results_and_marks_remainder_fa
     import subprocess
 
     env = cli_env
-    wavs = [wav_file(f"crash/{i}.wav", 1.0) for i in range(3)]
+    wavs = [wav_file(f"crash/{i}.wav", 1.0 + i * 0.01) for i in range(3)]
     keys = [str(w.resolve()) for w in wavs]
 
     # Preserve original fake for non-crashing stages.
@@ -584,3 +586,186 @@ def test_legacy_parquet_text_backfilled_without_rerunning_stages(cli_env, monkey
     rows = {r["path"]: r for r in store.read_rows()}
     assert rows[key]["success"] is True
     assert rows[key]["text"] == "SPEAKER_00: hello there"
+
+
+def _recording_batch(env_fixture, step3_payload=None):
+    """Fake stage runner whose payloads name the item key (content provenance)."""
+    calls = env_fixture.calls
+
+    def batch(stage, manifest_items, env=None, language="tl", model=None, batch_size=32, **kwargs):
+        calls.append((stage, [m["key"] for m in manifest_items]))
+        outcomes = {}
+        for item in manifest_items:
+            payload = {"stage": stage, "key": item["key"]}
+            if stage == "step3" and step3_payload is not None:
+                payload = step3_payload
+            Path(item["output"]).write_text(json.dumps(payload), encoding="utf-8")
+            outcomes[item["key"]] = (True, None)
+        return outcomes
+
+    return batch
+
+
+def test_renamed_file_relocates_cached_row_without_rerunning_stages(cli_env, monkeypatch):
+    env = cli_env
+    old_key = str(env.long_wav.resolve())
+    final = {"turns": [{"speaker": "SPEAKER_00", "text": "hello"}]}
+    monkeypatch.setattr(main, "_run_batch_stage", _recording_batch(env, final))
+
+    assert env.runner.invoke(main.app, ["run", old_key]).exit_code == 0
+    old_row = {r["path"]: r for r in store.read_rows()}[old_key]
+    assert old_row["text"] == "SPEAKER_00: hello"
+
+    new = env.cwd / "moved.wav"
+    env.long_wav.rename(new)  # same bytes, new path
+    env.calls.clear()
+    result = env.runner.invoke(main.app, ["run", str(new)])
+    assert result.exit_code == 0, result.output
+
+    assert env.calls == []  # no stage rerun for a pure rename
+    rows = store.read_rows()
+    assert len(rows) == 1
+    assert rows[0]["path"] == str(new.resolve())
+    assert rows[0]["local_path"] is None
+    for field in ("hash", "step1", "step2", "step3", "text", "success", "message"):
+        assert rows[0][field] == old_row[field]
+
+
+def test_force_on_renamed_file_reruns_stages_and_keeps_one_row(cli_env, monkeypatch):
+    env = cli_env
+    old_key = str(env.long_wav.resolve())
+    monkeypatch.setattr(main, "_run_batch_stage", _recording_batch(env))
+    assert env.runner.invoke(main.app, ["run", old_key]).exit_code == 0
+    old_step1 = {r["path"]: r for r in store.read_rows()}[old_key]["step1"]
+
+    new = env.cwd / "forced-move.wav"
+    env.long_wav.rename(new)
+    new_key = str(new.resolve())
+    env.calls.clear()
+    result = env.runner.invoke(main.app, ["run", new_key, "--force"])
+    assert result.exit_code == 0, result.output
+
+    assert [stage for stage, _ in env.calls] == ["step1", "step2", "step3"]
+    assert all(keys == [new_key] for _, keys in env.calls)
+    rows = store.read_rows()
+    assert len(rows) == 1
+    assert rows[0]["path"] == new_key
+    assert json.loads(rows[0]["step1"])["key"] == new_key
+    assert rows[0]["step1"] != old_step1  # forced results replace cached payloads
+
+
+def test_identical_bytes_in_one_run_collapse_to_last_path(cli_env):
+    env = cli_env
+    copy = env.cwd / "copy.wav"
+    copy.write_bytes(env.long_wav.read_bytes())
+    result = env.runner.invoke(main.app, ["run", str(env.long_wav), str(copy)])
+    assert result.exit_code == 0, result.output
+
+    rows = store.read_rows()
+    assert len(rows) == 1
+    assert rows[0]["path"] == str(copy.resolve())
+    assert rows[0]["hash"] == file_hash(copy)
+    # Only one work item reaches each stage: the later path wins in input order.
+    assert all(keys == [str(copy.resolve())] for _, keys in env.calls)
+    assert [stage for stage, _ in env.calls] == ["step1", "step2", "step3"]
+
+
+def test_same_path_changed_bytes_updates_in_place_and_reruns_stages(cli_env, wav_file):
+    env = cli_env
+    key = str(env.long_wav.resolve())
+    assert env.runner.invoke(main.app, ["run", key]).exit_code == 0
+    first = {r["path"]: r for r in store.read_rows()}[key]
+    env.calls.clear()
+
+    wav_file("long.wav", 0.9)  # same path, different audio bytes
+    result = env.runner.invoke(main.app, ["run", key])
+    assert result.exit_code == 0, result.output
+
+    assert [stage for stage, _ in env.calls] == ["step1", "step2", "step3"]
+    assert all(keys == [key] for _, keys in env.calls)
+    rows = {r["path"]: r for r in store.read_rows()}
+    assert len(rows) == 1
+    assert rows[key]["hash"] != first["hash"]
+    assert rows[key]["success"] is True
+
+
+def test_hash_matched_move_takes_path_from_unrelated_row(cli_env, monkeypatch, wav_file):
+    env = cli_env
+    monkeypatch.setattr(main, "_run_batch_stage", _recording_batch(env))
+    old = wav_file("old.wav", 1.1)
+    target = wav_file("target.wav", 0.8)
+    old_key, target_key = str(old.resolve()), str(target.resolve())
+
+    assert env.runner.invoke(main.app, ["run", str(old), str(target)]).exit_code == 0
+    rows = {r["path"]: r for r in store.read_rows()}
+    assert set(rows) == {old_key, target_key}
+    old_payloads = [rows[old_key][stage] for stage in STAGES]
+
+    # The old bytes now live at target.wav; old.wav is gone.
+    target.write_bytes(old.read_bytes())
+    old.unlink()
+    env.calls.clear()
+    result = env.runner.invoke(main.app, ["run", str(target)])
+    assert result.exit_code == 0, result.output
+
+    assert env.calls == []  # content cache hit, not a new item
+    final = store.read_rows()
+    assert len(final) == 1
+    assert final[0]["path"] == target_key
+    assert final[0]["hash"] == rows[old_key]["hash"]
+    assert [final[0][stage] for stage in STAGES] == old_payloads
+    assert old_key not in {row["path"] for row in final}
+
+
+def test_local_path_follows_content_based_rewrite(cli_env):
+    env = cli_env
+    url = "https://youtu.be/abc123XYZ09"
+    long_key = str(env.long_wav.resolve())
+
+    # Cached URL row (with a download path) moves onto a local path.
+    _seed_row(env.long_wav, key=url)
+    assert env.runner.invoke(main.app, ["run", str(env.long_wav)]).exit_code == 0
+    rows = store.read_rows()
+    assert len(rows) == 1
+    assert rows[0]["path"] == long_key
+    assert rows[0]["local_path"] is None
+
+    # Reverse: cached local row moves onto the URL; local_path is the download.
+    _seed_row(env.remote_wav)
+    result = env.runner.invoke(main.app, ["run", url])
+    assert result.exit_code == 0, result.output
+    rows = store.read_rows()
+    assert len(rows) == 1
+    assert rows[0]["path"] == url
+    assert rows[0]["local_path"] == str(env.remote_wav)
+    assert rows[0]["hash"] == file_hash(env.remote_wav)
+
+
+def test_hash_matched_rename_bypasses_speech_gate(cli_env, monkeypatch):
+    env = cli_env
+    old_key = _seed_row(env.long_wav)  # fully cached, digital-silent wav
+    renamed = env.cwd / "renamed-silent.wav"
+    env.long_wav.rename(renamed)
+
+    measured = []
+
+    def forbidden_gate(_audio):
+        measured.append(_audio)
+        return SimpleNamespace(ratio=0.0, max_dbfs=-90.0, noise_floor_dbfs=-90.0,
+                               threshold_dbfs=-90.0, frames=1, active_frames=0)
+
+    monkeypatch.setattr(main, "speech_ratio", forbidden_gate)
+    result = env.runner.invoke(main.app, [
+        "--log-level", "INFO", "run", str(renamed), "--min-speech-ratio", "0.9",
+    ])
+    assert result.exit_code == 0, result.output
+
+    assert measured == []  # cached bytes must not be re-gated after a move
+    assert env.calls == []
+    assert "speech ratio" not in result.output.lower()
+    rows = store.read_rows()
+    assert len(rows) == 1
+    assert rows[0]["path"] == str(renamed.resolve())
+    assert rows[0]["success"] is True
+    assert old_key != rows[0]["path"]
+

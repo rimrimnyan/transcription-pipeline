@@ -58,6 +58,8 @@ try:
         make_row,
         merge_rows,
         read_json,
+        relocate_row,
+        row_index,
         speech_ratio,
     )
     from .remote import download_audio
@@ -80,6 +82,8 @@ except ImportError:  # direct execution: python pipeline/main.py
         make_row,
         merge_rows,
         read_json,
+        relocate_row,
+        row_index,
         speech_ratio,
     )
     from remote import download_audio
@@ -428,7 +432,10 @@ def run(
         return
 
     existing = read_rows()
-    by_path = {row["path"]: row for row in existing}
+    # These indexes are only for the collection-time gate/staleness lookup.
+    # The parquet itself is always rewritten via merge_rows, which is the one
+    # content-aware upsert and rebuilds its own indexes as rows move.
+    by_hash, by_path = row_index(existing)
     provenance = build_provenance(whisper_language, nemotron_model, qwen_model)
 
     env_base = os.environ.copy()
@@ -440,17 +447,17 @@ def run(
 
     # ---- Phase 1: collection (no model is loaded here) ---------------------
     early_rows: list[dict] = []  # validation/download failures -> success=False
-    cached_rows: list[dict] = []  # unchanged path+hash+provenance -> reused as-is
+    cached_rows: list[dict] = []  # unchanged content+provenance -> reused as-is
     work_items: list[_Item] = []
+    # digest -> row/item already representing that content in this run, so
+    # byte-identical inputs collapse to one row (the last path wins).
+    collected: dict[str, dict | _Item] = {}
     skipped = 0
     for spec in specs:
-        # A path already in the parquet passed collection in a previous run.
-        # The speech gate is a collection-time-only concern, NOT stage
-        # provenance: never re-run collection-time audio checks (duration,
-        # validation, energy gate) for such paths. Enabling a stricter gate
-        # cannot skip, drop or fail an already-collected row; normal per-stage
-        # cache/staleness logic decides what to do with it. Hashing still runs
-        # when the file is readable so byte changes keep invalidating stages.
+        # A row at this path passed collection in a previous run. Once the bytes
+        # are known, a hash match anywhere upgrades that decision: a moved or
+        # renamed file is the same cached row, so it must never be re-validated
+        # or speech-gated just because its path changed.
         old_row = by_path.get(spec.path)
         steps = empty_steps()
         digest = None
@@ -464,20 +471,39 @@ def run(
             else:
                 audio = Path(spec.local_path or spec.path)
 
+            if audio.is_file():
+                digest = file_hash(audio)
+                hash_row = by_hash.get(digest)
+                if hash_row is not None:
+                    old_row = hash_row
+
+            # Identical bytes already collected in this run: fold this candidate
+            # into that row/item and let this (later) path win.
+            if digest and digest in collected:
+                previous = collected[digest]
+                previous_path = previous.spec.path if isinstance(previous, _Item) else previous["path"]
+                if isinstance(previous, _Item):
+                    previous.spec = row_spec
+                else:
+                    previous["path"] = row_spec.path
+                    previous["local_path"] = row_spec.local_path if row_spec.is_remote else None
+                LOG.warning("Duplicate audio hash %s for %s; keeping last path %s",
+                            digest, previous_path, row_spec.path)
+                continue
+
             if old_row is not None:
-                # Bypass all collection-time gates for an existing row. Only
-                # read the hash/header for staleness; even a missing or
-                # unreadable file leaves the row to the cache logic instead of
-                # turning it into a new failure.
-                if audio.is_file():
-                    digest = file_hash(audio)
+                # Bypass all collection-time gates for an existing row, matched
+                # by hash or by path. Only read the header for staleness; even a
+                # missing/unreadable file stays with the cache logic instead of
+                # becoming a new failure row.
+                if not audio.is_file():
+                    digest = old_row.get("hash")
+                    LOG.warning("Audio file missing for cached row %s: %s", spec.path, audio)
+                else:
                     try:
                         duration = audio_duration(audio)
                     except Exception:  # header only; stages report decode errors
                         LOG.debug("Cannot read duration for cached %s", spec.path, exc_info=True)
-                else:
-                    digest = old_row.get("hash")
-                    LOG.warning("Audio file missing for cached row %s: %s", spec.path, audio)
             else:
                 if not audio.is_file():
                     raise FileNotFoundError(f"Audio file not found: {audio}")
@@ -497,13 +523,21 @@ def run(
         except Exception as exc:  # noqa: BLE001 - isolate this item's failure
             message = _error_message(exc)
             LOG.error("FAILED %s: %s", spec.path, message)
-            early_rows.append(make_row(row_spec, digest, steps, False, message, provenance))
+            failure = make_row(row_spec, digest, steps, False, message, provenance)
+            early_rows.append(failure)
+            if digest:
+                collected[digest] = failure
             continue
 
         dirty = dirty_steps(old_row, digest, provenance, force)
         if old_row and not dirty:
-            LOG.info("SKIP %s: unchanged path, hash and provenance", spec.path)
-            cached_rows.append(old_row)
+            LOG.info("SKIP %s: unchanged hash and provenance%s", spec.path,
+                     f" (row moved from {old_row['path']})"
+                     if old_row["path"] != spec.path else "")
+            cached = relocate_row(old_row, row_spec)
+            cached_rows.append(cached)
+            if digest:
+                collected[digest] = cached
             continue
         LOG.info("COLLECTED %s (stages: %s)", spec.path, ", ".join(dirty))
         # Seed clean stages from the cache; batch dirs materialize them to files.
@@ -511,8 +545,11 @@ def run(
             for stage in STAGES:
                 if stage not in dirty and old_row.get(stage):
                     steps[stage] = old_row[stage]
-        work_items.append(_Item(spec=row_spec, audio=Path(audio), digest=digest,
-                                duration=duration, dirty=dirty, steps=steps))
+        item = _Item(spec=row_spec, audio=Path(audio), digest=digest,
+                     duration=duration, dirty=dirty, steps=steps)
+        work_items.append(item)
+        if digest:
+            collected[digest] = item
 
     # Rows for work items, keyed by path; updated after every stage so a crash
     # keeps partial step payloads (atomic parquet writes throughout). make_row
@@ -521,6 +558,8 @@ def run(
     pending_rows: dict[str, dict] = {}
 
     def _persist() -> None:
+        # merge_rows is the single content-keyed upsert: hash matches relocate
+        # rows (including path collisions) and path matches update in place.
         merged = merge_rows(existing, cached_rows + early_rows + list(pending_rows.values()))
         write_rows(merged)
 

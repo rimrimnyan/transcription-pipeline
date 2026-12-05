@@ -59,7 +59,7 @@ or `manifest.json` files are produced.
 
 | Column | Type | Meaning |
 | --- | --- | --- |
-| `path` | string | Upsert key: absolute-resolved local path, or the verbatim remote URL. |
+| `path` | string | Current location: absolute-resolved local path, or the verbatim remote URL. Rows are keyed by content (`hash`) first; a moved/renamed input rewrites this column on its existing row. |
 | `local_path` | string | Downloaded WAV path for remote inputs; `null` for local inputs. |
 | `hash` | string | SHA-256 of the local audio bytes (the download for URLs). The URL is never hashed. |
 | `step1` | string | Whisper result as a canonical JSON string (`null` if not reached). |
@@ -100,7 +100,8 @@ Changing a stage's provenance therefore invalidates that stage and every
 downstream stage. Failures are isolated per item: a bad file produces
 `success=false` with a useful `message` (and any partial step columns) while
 the rest of the batch continues. Writes use a temporary file plus atomic
-replace, and repeated inputs are deduped by `path` with the last row winning.
+replace, and rows are deduped **by content, not by path**: SHA-256 audio bytes
+identify a row. See [Content-keyed dedupe](#content-keyed-dedupe) below.
 
 ## Setup
 
@@ -166,17 +167,46 @@ validation instead of being dropped. No models or new packages are involved.
 
 The gate is a collection-time-only concern and is **not** part of stage
 provenance or cache staleness. If a normalized `path` is already in the current
-parquet, collection-time checks (duration, validation, and the speech gate) are
-bypassed for it: enabling or tightening `--min-speech-ratio` can never skip,
-remove, or fail an already-collected row, even if the file is now silent,
-short, unreadable or missing. Its existing row is reused and the normal
-per-stage dirty/staleness logic decides whether any stage reruns (audio bytes
-are still hashed when the file is readable, so real audio changes still
+parquet — or if the audio bytes match a row under a *different* path (a rename)
+— collection-time checks (duration, validation, and the speech gate) are
+bypassed: enabling or tightening `--min-speech-ratio` can never skip, remove,
+or fail an already-collected row, even if the file is now silent, short,
+unreadable or missing. Its existing row is reused at its current path and the
+normal per-stage dirty/staleness logic decides whether any stage reruns (audio
+bytes are still hashed when the file is readable, so real audio changes still
 invalidate stages; a missing file reuses the stored hash).
 
 ```bash
 uv run transcript run recordings/ --min-speech-ratio 0.1
 ```
+
+## Content-keyed dedupe
+
+Rows are upserted by **content hash first, path second** (`merge_rows` in
+`pipeline/common.py` is the single helper used for every write):
+
+1. A candidate's SHA-256 is computed as usual. If a row with that hash exists,
+   it is the same content: a different `path` simply rewrites that row's `path`
+   and `local_path` (rename/move), preserving its cached `step1`/`step2`/`step3`
+   payloads, `text`, provenance and status — no stage is recomputed just because
+   the file moved. A stage key present in the incoming row replaces the cached
+   value, including an explicit `null` from an interrupted rerun (so a crash
+   does not leave the row looking clean), and `text` is re-derived from the
+   resulting `step3`. A hash match also wins a path collision: any unrelated
+   row already occupying the new path is dropped (with a warning), leaving one
+   row per path and one per content.
+2. If no hash matches, the existing row at the same `path` is updated in place.
+   Changed bytes at a known path make the audio hash stale, so every stage is
+   dirty and reruns normally.
+3. Otherwise a new row is appended. Within one run, byte-identical inputs
+   collapse to a single row and the **last path in input order wins** (this also
+   applies to a file that moves twice). For URL inputs `local_path` follows the
+   same rewrite: it is the current download path; for local inputs it stays
+   `null`.
+
+**Caveat (deliberate):** two distinct inputs that are byte-identical copies
+collapse into one row — only one path survives, the most recent one. This is
+the cost of content-keyed dedupe; keep distinct bytes if you need two rows.
 
 Items are processed in stage-major order with **one model load per stage**.
 `--batch-size` defaults to 32 but now controls only internal flushing/progress
