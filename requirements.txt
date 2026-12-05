@@ -217,6 +217,8 @@ peft==0.22.0
 pillow==13.0.0
 platformdirs==4.14.9
 pluggy==1.7.0
+polars==2.2.0
+polars-runtime-32==2.2.0
 polyfactory==3.5.0
 pooch==1.9.0
 portalocker==4.4.2
