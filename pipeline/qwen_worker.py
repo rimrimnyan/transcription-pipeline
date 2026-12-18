@@ -4,8 +4,15 @@ from pathlib import Path
 
 try:
     from .common import QWEN_MODEL, read_json, whisper_windows, word_similarity, write_json
+    from .vllm_platform import ensure_vllm_cuda_platform
 except ImportError:  # direct execution: python pipeline/qwen_worker.py
     from common import QWEN_MODEL, read_json, whisper_windows, word_similarity, write_json
+    from vllm_platform import ensure_vllm_cuda_platform
+
+# Must run before any vllm import / current_platform access. vLLM is only
+# imported lazily inside load_model/reconcile_with_model below, so calling
+# this at module import time is early enough; see pipeline/vllm_platform.py.
+ensure_vllm_cuda_platform()
 
 SYSTEM_PROMPT = """You reconcile two ASR transcripts of the SAME recording.
 Nemotron turn boundaries, speaker IDs, and timestamps are fixed metadata.

@@ -23,13 +23,28 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import traceback
 from pathlib import Path
 
 try:
     from .common import read_json, write_json
+    from .vllm_platform import APPLIED_ENV, ensure_vllm_cuda_platform
 except ImportError:  # direct execution: python pipeline/batch_worker.py
     from common import read_json, write_json
+    from vllm_platform import APPLIED_ENV, ensure_vllm_cuda_platform
+
+# Spawn safety for the vLLM engine-core process: vLLM may start it with
+# the "spawn" start method (step2 always does in this repo), and a spawn
+# child re-runs this module top-level as __mp_main__ but does not re-run
+# the lazily imported step2/step3 worker modules. When the parent already
+# engaged the NVML fallback, pipeline/vllm_platform.py sets APPLIED_ENV,
+# which the child inherits; re-calling ensure here makes the patch
+# effective in the child before vLLM resolves its platform there. In the
+# parent (including step1, which never sets the marker) this is a no-op
+# and no torch/vLLM import is triggered. See pipeline/vllm_platform.py.
+if os.environ.get(APPLIED_ENV) == "1":
+    ensure_vllm_cuda_platform()
 
 
 def _load_step1(language: str):
