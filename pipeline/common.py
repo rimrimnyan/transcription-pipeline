@@ -41,6 +41,7 @@ SOURCE_FILES = (
     "whisper_worker.py",
     "nemotron_worker.py",
     "qwen_worker.py",
+    "vllm_platform.py",
 )
 
 # Dedupe is content-keyed: `hash` (SHA-256 of the audio bytes) is the primary
@@ -73,8 +74,8 @@ STAGE_SOURCES = {
     # bytes a stage sees for downloaded inputs; batch_worker.py drives every
     # stage subprocess.
     "step1": ("common.py", "main.py", "store.py", "remote.py", "batch_worker.py", "whisper_worker.py"),
-    "step2": ("common.py", "main.py", "store.py", "remote.py", "batch_worker.py", "nemotron_worker.py"),
-    "step3": ("common.py", "main.py", "store.py", "remote.py", "batch_worker.py", "qwen_worker.py"),
+    "step2": ("common.py", "main.py", "store.py", "remote.py", "batch_worker.py", "nemotron_worker.py", "vllm_platform.py"),
+    "step3": ("common.py", "main.py", "store.py", "remote.py", "batch_worker.py", "qwen_worker.py", "vllm_platform.py"),
 }
 
 
@@ -245,6 +246,34 @@ def transcript_text(step3: str | dict | None) -> str | None:
         label = "UNKNOWN" if speaker is None or speaker == "" else str(speaker)
         lines.append(f"{label}: {turn.get('text') or ''}")
     return "\n".join(lines) if lines else None
+
+
+def has_no_transcript_text(step3: str | dict | None) -> bool:
+    """True when a step3 payload explicitly carries no spoken text.
+
+    This is the post-transcription "no text at all" signal: a payload whose
+    ``turns`` are empty (``{"turns": []}``, for which ``transcript_text``
+    yields ``None``) or whose turns are all blank. Only an explicit ``turns``
+    key counts -- a missing/shapeless payload (no ``turns`` key, unparsable,
+    or ``None``) is *not* evidence of silence, so it is never evicted or
+    dirtied on shape alone; missing payloads are handled by the usual
+    dirty/missing logic instead.
+    """
+    if step3 is None:
+        return False
+    try:
+        payload = json.loads(step3) if isinstance(step3, str) else step3
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(payload, dict) or "turns" not in payload:
+        return False
+    turns = payload.get("turns")
+    if not isinstance(turns, list) or not turns:
+        return True
+    return not any(
+        isinstance(turn, dict) and str(turn.get("text") or "").strip()
+        for turn in turns
+    )
 
 
 def backfill_text(row: dict) -> dict:
@@ -758,6 +787,13 @@ def dirty_steps(
         payload = row.get(stage)
         # Treat None, missing key, or empty/whitespace-only string as missing.
         if payload is None or (isinstance(payload, str) and not payload.strip()):
+            dirty.add(stage)
+            continue
+        # A zero-turn (or all-blank-turn) step3 payload was a clean cache hit
+        # under shape-only checks; treat it as dirty so the item reruns step3
+        # and the orchestrator can evict it to the skip list instead of
+        # resurrecting a success row with no text.
+        if stage == "step3" and has_no_transcript_text(payload):
             dirty.add(stage)
             continue
         if any(row.get(field) != provenance.get(field) for field in STAGE_PROVENANCE[stage]):

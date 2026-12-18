@@ -96,3 +96,29 @@ def test_read_rows_backfills_text_from_legacy_step3_payload(tmp_path):
     current = tmp_path / "current.parquet"
     store.write_rows(read, current)
     assert store.read_rows(current)[0]["text"] == read[0]["text"]
+
+
+def test_write_skip_hashes_prunes_only_hashes_with_transcript_rows(tmp_path, monkeypatch):
+    """Ordering contract for post-transcription evictions.
+
+    ``write_skip_hashes`` prunes any hash that still has a transcripts row
+    (transcript wins). So a no-text hash survives only when the skip write
+    happens *after* the evicting transcripts write: with the evicted hash
+    absent from ``transcript_hashes`` it is kept, and while the row still
+    exists it is pruned -- exactly the pre-existing behavior, unchanged.
+    """
+    monkeypatch.chdir(tmp_path)
+    evicted = "evicted-hash"
+    other = "other-hash"
+
+    # After eviction: neither hash has a row, so both survive.
+    store.write_skip_hashes([evicted, other], transcript_hashes=set())
+    assert store.read_skip_hashes() == {evicted, other}
+
+    # Before eviction (row still present): the hash is pruned, others kept.
+    store.write_skip_hashes([evicted, other], transcript_hashes={evicted})
+    assert store.read_skip_hashes() == {other}
+
+    # Duplicates collapse and the file stays sorted/unique throughout.
+    store.write_skip_hashes([evicted, evicted, other], transcript_hashes=[])
+    assert store.read_skip_hashes() == {evicted, other}

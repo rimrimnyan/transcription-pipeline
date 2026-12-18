@@ -49,14 +49,23 @@ def test_step3_loads_once_and_writes_outputs(tmp_path, monkeypatch):
     loads = []
     monkeypatch.setattr(qwen_worker, "load_model",
                         lambda model: loads.append(model) or object())
+    # A realistic successful step3 payload carries a turn; a zero-turn
+    # payload is still ok=True at the worker level and is evicted to the
+    # skip list by the orchestrator in pipeline/main.py (covered there).
     monkeypatch.setattr(qwen_worker, "reconcile_with_model",
-                        lambda llm, text, nemo, max_tokens=4096: {"turns": [], "ok": True})
+                        lambda llm, text, nemo, max_tokens=4096: {
+                            "turns": [{"id": 0, "speaker": "SPEAKER_00", "text": "hello"}],
+                            "ok": True})
 
     whisper = tmp_path / "w.json"
     nemotron = tmp_path / "n.json"
     out = tmp_path / "f.json"
     whisper.write_text(json.dumps({"text": "hello"}), encoding="utf-8")
-    nemotron.write_text(json.dumps({"turns": [], "ctc": {}}), encoding="utf-8")
+    nemotron.write_text(json.dumps({
+        "turns": [{"id": 0, "speaker": "SPEAKER_00", "start": 0.0, "end": 1.0,
+                   "nemotron_text": "hello"}],
+        "ctc": {},
+    }), encoding="utf-8")
     manifest = tmp_path / "manifest.json"
     results = tmp_path / "results.json"
     manifest.write_text(json.dumps([
@@ -66,7 +75,9 @@ def test_step3_loads_once_and_writes_outputs(tmp_path, monkeypatch):
     outcomes = batch_worker.run_manifest("step3", manifest, results, model="qwen-model")
     assert len(loads) == 1
     assert outcomes == [{"key": "a", "ok": True, "message": None}]
-    assert json.loads(out.read_text(encoding="utf-8"))["ok"] is True
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["ok"] is True
+    assert payload["turns"][0]["text"] == "hello"
 
 
 def test_step1_batch_size_32_loads_once_and_flushes_at_chunk_boundaries(tmp_path, monkeypatch):

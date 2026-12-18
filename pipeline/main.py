@@ -54,6 +54,7 @@ try:
         empty_steps,
         expand_inputs,
         file_hash,
+        has_no_transcript_text,
         is_too_short,
         make_row,
         merge_rows,
@@ -85,6 +86,7 @@ except ImportError:  # direct execution: python pipeline/main.py
         empty_steps,
         expand_inputs,
         file_hash,
+        has_no_transcript_text,
         is_too_short,
         make_row,
         merge_rows,
@@ -383,6 +385,7 @@ class _Item:
     dirty: list[str]
     steps: dict[str, str | None] = field(default_factory=empty_steps)
     failed: bool = False
+    evicted: bool = False
     message: str | None = None
 
 
@@ -446,9 +449,11 @@ def run(
         return
 
     existing = read_rows()
-    # Persistent silence skips: load once per run (a corrupt file warns once and
-    # is treated as empty), accumulate new ones in memory, write the union once
-    # at the end of collection. Cached transcripts always win over this list.
+    # Persistent skips (collection speech gate + post-transcription no-text
+    # evictions): load once per run (a corrupt file warns once and is treated
+    # as empty), accumulate new ones in memory, write the union at the end of
+    # collection and after any stage that evicts a no-text item. Cached
+    # transcripts always win over this list.
     skipped_hashes = read_skip_hashes()
     new_skip_hashes: set[str] = set()
     # These indexes are only for the collection-time gate/staleness lookup.
@@ -537,7 +542,7 @@ def run(
                     continue
                 if digest and digest in skipped_hashes and not force:
                     LOG.info(
-                        "SKIP %s: audio hash %s previously skipped for low speech ratio "
+                        "SKIP %s: audio hash %s previously skipped "
                         "in %s; no parquet row, no model (use --force to retry)",
                         spec.path, digest, SKIP_HASHES_PATH,
                     )
@@ -605,17 +610,87 @@ def run(
             LOG.info("Recorded %d new silent hash(es) in %s",
                      len(new_skip_hashes), SKIP_HASHES_PATH)
 
+    # Post-transcription "no text at all" evictions: an item that completes
+    # every dirty stage successfully but whose final step3 carries no spoken
+    # text (zero/blank turns) leaves no transcripts row at all; its content
+    # hash joins the persistent skip list instead, so later runs skip it
+    # without rerunning any model (unless --force). Evicted hashes/paths are
+    # filtered out of every later persist -- including merges against the
+    # pre-run `existing` snapshot and rows flushed interim during earlier
+    # stages -- so a removed row can never be resurrected.
     # Rows for work items, keyed by path; updated after every stage so a crash
     # keeps partial step payloads (atomic parquet writes throughout). make_row
     # derives `text` from the step3 payload, so interim rows and failures at or
     # before step3 leave it null.
     pending_rows: dict[str, dict] = {}
+    evicted_hashes: set[str] = set()
+    evicted_paths: set[str] = set()
+    no_text_hashes: set[str] = set()  # evictions not yet flushed to the skip file
 
-    def _persist() -> None:
+    def _is_evicted(row: dict) -> bool:
+        digest = row.get("hash")
+        return bool(digest and digest in evicted_hashes) or row.get("path") in evicted_paths
+
+    def _record_no_text_eviction(it: _Item) -> None:
+        nonlocal skipped
+        it.evicted = True
+        evicted_paths.add(it.spec.path)
+        pending_rows.pop(it.spec.path, None)
+        digest = it.digest
+        if not digest and it.audio.is_file():
+            try:
+                digest = file_hash(it.audio)
+            except Exception:  # noqa: BLE001 - eviction by path still applies
+                digest = None
+        if digest:
+            it.digest = digest
+            evicted_hashes.add(digest)
+            no_text_hashes.add(digest)
+        skipped += 1
+        LOG.info(
+            "SKIP %s: transcription produced no text at all (audio hash %s); "
+            "evicting any transcripts row and recording the hash in %s",
+            it.spec.path, digest, SKIP_HASHES_PATH,
+        )
+
+    def _flush_no_text_hashes(transcript_rows) -> None:
+        """Persist pending no-text evictions after a transcripts write.
+
+        Must only be called with rows from a persist that already excluded
+        the evicted rows: ``write_skip_hashes`` prunes hashes that still
+        have a transcripts row, so the removal has to land first or the
+        newly added hashes would be pruned straight back out. Re-reads the
+        skip file like the collection-time write so concurrent additions
+        survive; a failure warns and keeps the hashes pending for the next
+        flush point (the end of the run) instead of aborting processing.
+        """
+        if not no_text_hashes:
+            return
+        transcript_hashes = {row.get("hash") for row in transcript_rows if row.get("hash")}
+        try:
+            current_hashes = read_skip_hashes()
+            write_skip_hashes(
+                skipped_hashes | current_hashes | new_skip_hashes | no_text_hashes,
+                transcript_hashes=transcript_hashes,
+            )
+        except Exception as exc:  # noqa: BLE001 - skip cache is best-effort
+            LOG.warning("Could not write %s (%s); continuing without persisting "
+                        "the no-text skip(s): %s",
+                        SKIP_HASHES_PATH, type(exc).__name__, exc)
+        else:
+            LOG.info("Recorded %d no-text hash(es) in %s",
+                     len(no_text_hashes), SKIP_HASHES_PATH)
+            no_text_hashes.clear()
+
+    def _persist() -> list[dict]:
         # merge_rows is the single content-keyed upsert: hash matches relocate
         # rows (including path collisions) and path matches update in place.
+        # Evicted (no-text) items are filtered from the merged result so
+        # neither the pre-run snapshot nor an interim flush can resurrect them.
         merged = merge_rows(existing, cached_rows + early_rows + list(pending_rows.values()))
+        merged = [row for row in merged if not _is_evicted(row)]
         write_rows(merged)
+        return merged
 
     # Stage-major order across the whole collected set: run step1 over ALL
     # items, then step2 over ALL eligible items, then step3 over ALL eligible
@@ -633,7 +708,8 @@ def run(
         _persist()
 
     for stage in STAGES:
-        needing_all = [it for it in work_items if not it.failed and stage in it.dirty]
+        needing_all = [it for it in work_items
+                       if not it.failed and not it.evicted and stage in it.dirty]
         if not needing_all:
             continue
         LOG.info("STAGE %s: %d item(s) (batch-size %d) -> one subprocess, one model load",
@@ -711,6 +787,8 @@ def run(
                                             it.spec, it.digest, dict(it.steps), False,
                                             "interrupted: batch did not complete (rerun to resume)",
                                             provenance)
+                                    elif has_no_transcript_text(it.steps.get("step3")):
+                                        _record_no_text_eviction(it)
                                     else:
                                         pending_rows[key] = make_row(
                                             it.spec, it.digest, dict(it.steps), True, None, provenance)
@@ -738,7 +816,9 @@ def run(
                         LOG.error("FAILED %s: %s", it.spec.path, it.message)
                         pending_rows[it.spec.path] = make_row(
                             it.spec, it.digest, dict(it.steps), False, it.message, provenance)
-                _persist()
+                # Persist transcripts first (evictions filtered out), then
+                # the skip hashes, so pruning cannot drop the new hashes.
+                _flush_no_text_hashes(_persist())
                 continue
             for it in needing_all:
                 outcome = outcomes.get(it.spec.path)
@@ -776,15 +856,25 @@ def run(
                             it.spec, it.digest, dict(it.steps), False,
                             "interrupted: batch did not complete (rerun to resume)",
                             provenance)
+                    elif has_no_transcript_text(it.steps.get("step3")):
+                        _record_no_text_eviction(it)
                     else:
                         pending_rows[it.spec.path] = make_row(
                             it.spec, it.digest, dict(it.steps), True, None, provenance)
                         LOG.info("OK %s", it.spec.path)
-            _persist()
+            # Transcripts land first (evictions filtered out); only then
+            # flush the new skip hashes, or the writer's pruning (transcript
+            # row wins) would remove them again.
+            _flush_no_text_hashes(_persist())
 
     final_work_rows = list(pending_rows.values())
     merged = merge_rows(existing, cached_rows + early_rows + final_work_rows)
+    merged = [row for row in merged if not _is_evicted(row)]
     write_rows(merged)
+    # Safety-net flush: evictions already flushed after their stage persist
+    # above, so this only writes if an earlier flush failed (hashes stay
+    # pending) or a later code path evicted without one.
+    _flush_no_text_hashes(merged)
     failed = sum(1 for r in (early_rows + final_work_rows) if not r.get("success"))
     LOG.info(
         "Wrote %d row(s) to %s (%d failed, %d excluded)",

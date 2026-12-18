@@ -239,6 +239,16 @@ If the new measurement still fails, the hash stays in the list (deduplicated).
 Once any `transcripts.parquet` row exists for those bytes, that row wins over a
 stale skip-hash entry on subsequent runs.
 
+The same skip list also collects audio that passes the collection-time gate
+but produces **no text at all** after transcription (a step3 result with zero
+turns, or only blank turns): the item completes its stages, leaves no
+transcripts row (a previously stored row for those bytes is evicted), and its
+hash is recorded in `skip_hashes.parquet` — written after the evicting
+transcripts write, so the pruning above cannot drop it — so later runs skip it
+without rerunning any model. `--force` bypasses the lookup and re-evicts it
+the same way. A cached zero-turn row is treated as dirty step3 rather than a
+clean cache hit, so legacy empty results rerun once and are then evicted.
+
 ## Content-keyed dedupe
 
 Rows are upserted by **content hash first, path second** (`merge_rows` in
@@ -305,6 +315,31 @@ To serve Nemotron separately on port 16767 (with the CTC timestamp middleware):
 uv run transcript serve --gpu 0
 ```
 
+## Troubleshooting
+
+### NVML / driver mismatch: `RuntimeError: Device string must not be empty`
+
+On a host whose NVIDIA driver and userspace libraries mismatch, vLLM's
+platform probe (`pynvml`) can fail even though CUDA itself works
+(`torch.cuda.is_available()` is true). vLLM then selects
+`UnspecifiedPlatform` with `device_type=""` and model load dies with
+`RuntimeError: Device string must not be empty` in step2/step3.
+
+As a stopgap, `pipeline/vllm_platform.py` (`ensure_vllm_cuda_platform()`,
+called at import time by `pipeline/nemotron_worker.py` and
+`pipeline/qwen_worker.py`, and re-applied in spawned engine-core children
+via `pipeline/batch_worker.py`) detects exactly that case — CUDA available
+but vLLM resolved to `UnspecifiedPlatform` — and forces the CUDA platform
+qualname, which makes vLLM use its non-NVML CUDA platform. It does nothing
+on healthy hosts, CPU-only machines, or when you set the opt-out
+`TRANSCRIPT_NO_VLLM_PLATFORM_FALLBACK=1`. When the fallback engages it logs
+a WARNING (`NVML platform detection failed; forcing vLLM CUDA platform
+(non-NVML mode)`).
+
+This is only a stopgap: under the non-NVML platform, NVML/NVLink-dependent
+features degrade (e.g. NUMA detection). Fix the driver/userspace mismatch
+properly rather than relying on the fallback long-term.
+
 ## Layout
 
 - `pipeline/main.py` — Typer CLI, collect-then-batch orchestration and error isolation
@@ -313,6 +348,7 @@ uv run transcript serve --gpu 0
   and the single-column `./skip_hashes.parquet` cache
 - `pipeline/remote.py` — yt-dlp/ffmpeg download cache
 - `pipeline/batch_worker.py` — batch entry point: loads one model once, loops a manifest, records per-item errors
+- `pipeline/vllm_platform.py` — guardrailed NVML-broken-host fallback forcing vLLM's CUDA (non-NVML) platform for step2/step3; see Troubleshooting
 - `pipeline/*_worker.py` — individual stages (importable `load_model`/`transcribe`/`reconcile` plus thin single-file CLI)
 - `scripts/` — environment setup and model server
 - `tests/` — GPU-free unit and CLI tests (`uv run pytest`)

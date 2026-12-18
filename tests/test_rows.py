@@ -18,6 +18,7 @@ from pipeline.common import (
     dirty_steps,
     empty_steps,
     file_hash,
+    has_no_transcript_text,
     is_stale,
     make_row,
     merge_rows,
@@ -85,6 +86,43 @@ def test_make_row_derives_text_from_step3_and_keeps_failures_null(provenance):
     zero_turns = make_row(spec, "h1", {**steps, "step3": canonical_json({"turns": []})},
                           True, None, prov)
     assert zero_turns["text"] is None
+
+
+def test_zero_or_blank_turns_are_no_text_and_dirty_step3(provenance):
+    """Zero-turn step3 used to be a clean cache hit; it must now be dirty.
+
+    The orchestrator reruns such an item's step3 and, if the result still
+    has no text, evicts the row to the skip list -- a cached zero-turn row
+    must never simply be reused as a success.
+    """
+    prov = provenance()
+    shapeless = {s: canonical_json({"stage": s}) for s in ("step1", "step2")}
+
+    for step3_payload in (
+        {"turns": []},
+        {"turns": [{"speaker": "SPEAKER_00", "text": ""}]},
+        {"turns": [{"speaker": "SPEAKER_00", "text": "   "}]},
+        {"turns": None},
+    ):
+        payload = canonical_json(step3_payload)
+        assert has_no_transcript_text(payload) is True
+        row = make_row(InputSpec(path="/a.wav"), "h1",
+                       {**shapeless, "step3": payload}, True, None, prov)
+        assert row["text"] is None or row["text"].strip().endswith(":")
+        assert dirty_steps(row, "h1", prov) == ["step3"]
+
+    # Non-empty text is unaffected, and still a clean cache hit.
+    good = make_row(InputSpec(path="/a.wav"), "h1",
+                    {**shapeless, "step3": canonical_json({"turns": STEP3_TURNS})},
+                    True, None, prov)
+    assert has_no_transcript_text(good["step3"]) is False
+    assert dirty_steps(good, "h1", prov) == []
+
+    # Shape alone is not silence: missing/shapeless payloads are not
+    # no-text (they stay on the usual missing-dirty path only when absent).
+    assert has_no_transcript_text(None) is False
+    assert has_no_transcript_text(canonical_json({"stage": "step3"})) is False
+    assert has_no_transcript_text("not-json") is False
 
 
 def test_text_is_not_a_stage_for_staleness(provenance):

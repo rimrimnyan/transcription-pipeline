@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -337,6 +338,185 @@ def test_write_re_reads_skip_file_to_merge_concurrent_additions(cli, monkeypatch
     assert result.exit_code == 0, result.output
     assert len(reads) == 2
     assert set(skip_values()) == {"initial-hash", "other-run-hash", digest}
+
+
+GOOD_STEP3 = {"turns": [{"speaker": "SPEAKER_00", "text": "hello there"}]}
+
+
+def install_step3_payloads(monkeypatch, cli, payloads_by_name, rows_at_step3=None):
+    """Replace the batch runner: step3 payloads chosen by wav file name.
+
+    ``payloads_by_name`` is read at call time, so a test can mutate it
+    between runs (e.g. good text first, zero turns under --force later).
+    """
+
+    def fake_batch(stage, manifest_items, env=None, language="tl", model=None,
+                   batch_size=32, **kwargs):
+        cli.calls.append((stage, [item["key"] for item in manifest_items]))
+        if stage == "step3" and rows_at_step3 is not None:
+            rows_at_step3.append(store.read_rows())
+        outcomes = {}
+        for item in manifest_items:
+            if stage == "step3":
+                payload = payloads_by_name.get(Path(item["key"]).name, GOOD_STEP3)
+            else:
+                payload = {"stage": stage}
+            Path(item["output"]).write_text(json.dumps(payload), encoding="utf-8")
+            outcomes[item["key"]] = (True, None)
+        return outcomes
+
+    monkeypatch.setattr(main, "_run_batch_stage", fake_batch)
+
+
+def test_zero_text_result_evicted_and_hash_skipped_on_later_runs(cli, monkeypatch):
+    no_text = cli.wav("no-text.wav", 1.0)
+    good = cli.wav("good.wav", 1.1)  # distinct bytes from no-text.wav
+    no_text_digest, good_digest = file_hash(no_text), file_hash(good)
+    assert no_text_digest != good_digest
+    rows_at_step3 = []
+    install_step3_payloads(
+        monkeypatch, cli, {"no-text.wav": {"turns": []}}, rows_at_step3)
+
+    result = invoke(cli, no_text, good)
+    assert result.exit_code == 0, result.output
+    # The step3 batch ran for both items and an interim (pre-step3) row for
+    # the no-text item had already been persisted by the earlier flushes...
+    assert [stage for stage, _ in cli.calls] == ["step1", "step2", "step3"]
+    assert any(
+        any(row["path"] == str(no_text.resolve()) for row in rows)
+        for rows in rows_at_step3
+    )
+    # ...but the final parquet has no row for it (interim flush included),
+    # while the item with real text is stored untouched.
+    rows = store.read_rows()
+    assert [row["path"] for row in rows] == [str(good.resolve())]
+    assert rows[0]["success"] is True and rows[0]["text"] == "SPEAKER_00: hello there"
+    assert rows[0]["hash"] == good_digest
+    # Its hash landed in the skip list (written after the evicting
+    # transcripts write, so pruning did not remove it); the good hash did not.
+    assert skip_values() == [no_text_digest]
+    assert "produced no text" in result.output
+    assert "skip_hashes.parquet" in result.output
+
+    # Later run: skipped via the skip file with no model work at all.
+    cli.calls.clear()
+    again = invoke(cli, no_text, good)
+    assert again.exit_code == 0, again.output
+    assert cli.calls == []
+    assert [row["path"] for row in store.read_rows()] == [str(good.resolve())]
+    assert skip_values() == [no_text_digest]
+
+    # --force bypasses the skip lookup, reruns, and is re-evicted the same
+    # way (no row, no duplicated skip hash).
+    cli.calls.clear()
+    forced = invoke(cli, no_text, good, extra=["--force"])
+    assert forced.exit_code == 0, forced.output
+    assert [stage for stage, _ in cli.calls] == ["step1", "step2", "step3"]
+    assert [row["path"] for row in store.read_rows()] == [str(good.resolve())]
+    assert skip_values() == [no_text_digest]
+
+
+@pytest.mark.parametrize("payload", [
+    {"turns": [{"speaker": "SPEAKER_00", "text": ""}]},
+    {"turns": [{"speaker": "SPEAKER_00", "text": "   "}]},
+])
+def test_blank_turn_text_is_no_text_and_evicted(cli, monkeypatch, payload):
+    wav = cli.wav("blank.wav", 1.0)
+    digest = file_hash(wav)
+    install_step3_payloads(monkeypatch, cli, {"blank.wav": payload})
+
+    result = invoke(cli, wav)
+    assert result.exit_code == 0, result.output
+    assert store.read_rows() == []
+    assert skip_values() == [digest]
+    assert "produced no text" in result.output
+
+
+def test_force_rerun_to_zero_text_removes_preexisting_row(cli, monkeypatch):
+    """Eviction must beat the pre-run snapshot, not just the pending row."""
+    wav = cli.wav("evict.wav", 1.0)
+    digest = file_hash(wav)
+    payloads = {"evict.wav": GOOD_STEP3}
+    install_step3_payloads(monkeypatch, cli, payloads)
+
+    assert invoke(cli, wav).exit_code == 0
+    rows = store.read_rows()
+    assert len(rows) == 1 and rows[0]["success"] is True
+    assert rows[0]["text"] == "SPEAKER_00: hello there"
+
+    # Same bytes, forced rerun, now zero turns: the previously stored row
+    # (in the `existing` snapshot every merge starts from) must not
+    # resurrect the item as a success.
+    payloads["evict.wav"] = {"turns": []}
+    cli.calls.clear()
+    result = invoke(cli, wav, extra=["--force"])
+    assert result.exit_code == 0, result.output
+    assert [stage for stage, _ in cli.calls] == ["step1", "step2", "step3"]
+    assert store.read_rows() == []
+    assert skip_values() == [digest]
+    assert "produced no text" in result.output
+
+
+def test_legacy_zero_turn_row_reruns_only_step3_then_evicts(cli, monkeypatch):
+    """A cached {"turns": []} row is dirty step3, never a clean reuse."""
+    wav = cli.wav("legacy.wav", 1.0)
+    digest = file_hash(wav)
+    row = make_row(
+        InputSpec(path=str(wav.resolve())), digest,
+        {
+            "step1": canonical_json({"stage": "step1"}),
+            "step2": canonical_json({"stage": "step2"}),
+            "step3": canonical_json({"turns": []}),
+        },
+        True, None, build_provenance("tl", NEMOTRON_MODEL, QWEN_MODEL),
+    )
+    store.write_rows([row])
+    install_step3_payloads(monkeypatch, cli, {"legacy.wav": {"turns": []}})
+
+    result = invoke(cli, wav)
+    assert result.exit_code == 0, result.output
+    # Only step3 reran (step1/step2 payloads were clean-seeded from cache)...
+    assert cli.calls == [("step3", [str(wav.resolve())])]
+    # ...and the zero result evicted the legacy row into the skip list.
+    assert store.read_rows() == []
+    assert skip_values() == [digest]
+
+
+def test_partial_step3_crash_still_evicts_zero_text_success(cli, monkeypatch):
+    """A step3 success flushed before a worker crash is evicted, not kept."""
+    no_text = cli.wav("crash-no-text.wav", 1.0)
+    other = cli.wav("crash-other.wav", 1.1)
+    no_text_digest = file_hash(no_text)
+    no_text_key = str(no_text.resolve())
+
+    def crashing_batch(stage, manifest_items, env=None, language="tl", model=None,
+                       batch_size=32, **kwargs):
+        cli.calls.append((stage, [item["key"] for item in manifest_items]))
+        if stage == "step3":
+            first = manifest_items[0]
+            assert first["key"] == no_text_key
+            Path(first["output"]).write_text(
+                json.dumps({"turns": []}), encoding="utf-8")
+            err = subprocess.CalledProcessError(1, ["batch_worker"], stderr="worker boom")
+            err.partial_outcomes = {first["key"]: (True, None)}  # type: ignore[attr-defined]
+            raise err
+        outcomes = {}
+        for item in manifest_items:
+            Path(item["output"]).write_text(json.dumps({"stage": stage}), encoding="utf-8")
+            outcomes[item["key"]] = (True, None)
+        return outcomes
+
+    monkeypatch.setattr(main, "_run_batch_stage", crashing_batch)
+    result = invoke(cli, no_text, other)
+    assert result.exit_code == 0, result.output
+
+    # The flushed zero-turn success was evicted + skip-recorded at the
+    # crash-path persist; the unprocessed item remains a failure row.
+    rows = store.read_rows()
+    assert [row["path"] for row in rows] == [str(other.resolve())]
+    assert rows[0]["success"] is False
+    assert skip_values() == [no_text_digest]
+    assert "produced no text" in result.output
 
 
 def test_skip_write_failure_warns_and_processing_continues(cli, monkeypatch):
